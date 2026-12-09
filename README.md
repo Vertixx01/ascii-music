@@ -59,33 +59,40 @@ The covers, track names and lyrics in these pictures were generated for the scre
 - **Equalizer**: eight bands, presets for flat, bass boost, vocal, treble and loudness.
 - **Crossfade** between tracks, and a **sleep timer** that fades out after a set time or at the end of the track.
 - **Export**: save the art as a PNG, copy it as text, or record a few seconds of it as a WebM or GIF.
-- **Updates**: the installed app can check for a new version on launch and install it when you close it. You can turn the check off.
+- **Updates**: the app can check for a new version on launch and point you to it. You can turn the check off.
+- **Every platform**: Windows, macOS and Linux, plus Android and iOS (see [Platforms](#platforms)).
 
 ## Download
 
-Get the installer for your system from the [latest release](https://github.com/Vertixx01/ascii-music/releases/latest): a setup `.exe` for Windows, a `.dmg` for macOS, an `.AppImage` for Linux. The Windows and macOS builds are not code-signed, so the system warns you the first time you open them.
+Get the build for your system from the [latest release](https://github.com/Vertixx01/ascii-music/releases/latest): a `.zip` for Windows, a `.zip` with the app for macOS, a `.tar.gz` for Linux and an `.apk` for Android. Unzip and run `ascii_music`. The Windows and macOS builds are not code-signed, so the system warns you the first time you open them.
 
 ## Run from source
 
-You need [Node.js](https://nodejs.org) 20 or newer.
+The app is written in [Flutter](https://flutter.dev) (3.38 or newer).
 
 ```sh
-npm install
-npm start
+flutter pub get
+flutter run -d windows        # or macos, linux, or a connected phone
 ```
 
-`npm start` builds the app and opens it. To open files straight away, pass them along: `npm start -- path/to/song.mp3`.
+To open files straight away, pass them along: `flutter run -d windows --dart-entrypoint-args path/to/song.mp3`. A built app takes them as ordinary arguments, so "Open with" works too.
+
+On Linux, Flutter needs `clang cmake ninja-build pkg-config libgtk-3-dev` to build.
 
 ### For online search
 
 Online search runs two programs:
 
 - [yt-dlp](https://github.com/yt-dlp/yt-dlp) fetches the audio.
-- [ffmpeg](https://ffmpeg.org) writes the tags and cover. It is also what turns a recorded clip into a GIF.
+- [ffmpeg](https://ffmpeg.org) writes the tags and cover. It also records clips of the art, and decodes the few formats the audio engine cannot (M4A and AAC).
 
 If they are already on your `PATH`, the app uses those. If not, it downloads them itself on first launch (or the first time you search) into its own data folder, and uses them from there; nothing is added to your `PATH`. The files come from the official yt-dlp release and the yt-dlp project's ffmpeg builds on GitHub, and each download is checked against its published SHA-256 checksum before it is used. The setup guide shows whether both were found, and settings, online search, "yt-dlp and ffmpeg" installs what is missing or refreshes the app's own yt-dlp.
 
 On macOS only yt-dlp can be installed this way; get ffmpeg with `brew install ffmpeg`. Everything else in the app works without either program.
+
+### Platforms
+
+Everything works on Windows, macOS and Linux. On Android and iOS the player, art, lyrics, library, playlists, equalizer and online search work, with the screen's buttons standing in for the keyboard; but phones cannot run yt-dlp or ffmpeg, so fetching tracks, recording clips and playing M4A/AAC files are desktop-only. Mini mode and always on top are desktop-only too. There is no web build: a browser cannot read your music folder or run the online search.
 
 ## Shortcuts
 
@@ -119,7 +126,8 @@ Press <kbd>?</kbd> in the app for this list, or <kbd>tab</kbd> for the menu.
 | <kbd>e</kbd> / <kbd>c</kbd> | Save the art as a PNG / copy it as text |
 | <kbd>.</kbd> | Record a clip of the art (press again to stop early) |
 | <kbd>,</kbd> | Settings |
-| <kbd>F12</kbd> | Developer tools |
+
+The keyboard's media keys (play/pause, next, previous) work while the window has focus.
 
 ## Lyrics
 
@@ -150,58 +158,49 @@ What leaves your computer: the text or link you typed goes to YouTube Music or S
 
 ## Recording a clip
 
-<kbd>.</kbd> records the art for 10 seconds (5 to 30, under settings), together with the music that is playing, and then asks where to save it. The clip is a WebM video. If ffmpeg is installed you can pick GIF in the save dialog instead; a GIF has no sound and is scaled down so it stays small enough to share.
+<kbd>.</kbd> records the art for 10 seconds (5 to 30, under settings), together with the music that is playing, and then asks where to save it. The clip is a WebM video. Name it `.gif` in the save dialog to get a GIF instead; a GIF has no sound and is scaled down so it stays small enough to share. Recording uses ffmpeg, so it is desktop-only.
 
 ## Updates and about
 
-The installed app asks GitHub's release page for a newer version each time it starts. On Windows, and on Linux when run as an AppImage, it downloads the new version in the background and installs it when you close the app. On macOS it only tells you a new version is out, because an unsigned app cannot replace itself. The check sends nothing but an ordinary request to GitHub. Turn it off under settings, updates, "check on launch"; "check now" in the same place runs it by hand.
-
-The app can only update itself from a build made by the release workflow below. Run from source, or built locally with `npm run dist`, it says updates are not available in that copy.
+The app asks GitHub's release page for a newer version each time it starts. When one is out it says so, and "check now" (or <kbd>o</kbd> in the about box) opens the release page to download it. The check sends nothing but an ordinary request to GitHub. Turn it off under settings, updates, "check on launch".
 
 "about…" in the menu shows the version, who made it and where the update check stands.
 
-## Building installers
+## Building
 
 ```sh
-npm run dist          # Windows installer (run on Windows)
-npm run dist:mac      # macOS disk image (run on a Mac)
-npm run dist:linux    # Linux AppImage (run on Linux)
+flutter build windows     # on Windows: build/windows/x64/runner/Release
+flutter build macos       # on a Mac:   build/macos/Build/Products/Release
+flutter build linux       # on Linux:   build/linux/x64/release/bundle
+flutter build apk         # Android:    build/app/outputs/flutter-apk
+flutter build ios         # on a Mac, with Xcode and a signing team
 ```
-
-Installers land in `release/`. Only the Windows build has been run so far; the macOS and Linux targets are configured but untested.
 
 Two workflows live in `.github/workflows`:
 
-- **ci.yml** type-checks and builds on Windows and Linux for every push and pull request.
-- **release.yml** runs when you push a tag like `v1.0.1`. It builds the installers on Windows, macOS and Linux and attaches them to a GitHub release for that tag, along with the small `latest*.yml` files the app reads to find updates. The tag must match `version` in `package.json`, since that is the number the app compares.
-
-The project's `.npmrc` pins `os=win32`, which the machine it was written on needs. The workflows override that per runner. If you develop on macOS or Linux, delete that line.
+- **ci.yml** analyzes the code and builds for Windows, Linux and Android on every push and pull request.
+- **release.yml** runs when you push a tag like `v1.0.1`. It builds Windows, macOS, Linux and Android and attaches them to a GitHub release for that tag. The tag must match `version` in `pubspec.yaml` and `appVersion` in `lib/services/files.dart`, since that is the number the app compares.
 
 ## Project layout
 
 ```
-src/
-  main/        Electron main process
-    main.ts      window, file dialogs, tags, library scan, playlists, saving files
-    online.ts    online search, matching and fetching; installs yt-dlp and ffmpeg
-    updater.ts   checks for and installs new versions
-    preload.ts   the small API the window is allowed to call
-  renderer/    the window
-    app.ts       ties everything together: queue, playback, keys, menus
-    ascii.ts     turns a cover into the moving ASCII art
-    player.ts    two audio decks, equalizer, crossfade
-    lyrics.ts, lyricsview.ts   parsing and showing lyrics
-    equalizer.ts, playlists.ts, library.ts, recorder.ts, tour.ts, about.ts, menu.ts   the panels
-    settings.ts  saved settings, session and playlists
-  shared/types.ts   types shared by both sides
-build/         the app icon (icon.svg is the source, icon.png is what the installers use)
-build.mjs      bundles everything into dist/ with esbuild
+lib/
+  main.dart        starts the window, the audio engine and the app
+  app/
+    controller.dart  ties everything together: queue, playback, keys, menus
+    window.dart      window size, mini mode, always on top
+  art/             turns a cover into the moving ASCII art (glyph atlas, nine visual modes)
+  audio/           two audio decks, equalizer, crossfade, the spectrum the art follows
+  core/            settings, session and playlists; lyrics parsing; shared types
+  services/        files, tags and library scan; online search and fetching; yt-dlp and ffmpeg;
+                   recording; update check; file dialogs
+  ui/              the screen, the bar, the queue, the lyrics view, and the panels in ui/panels/
+assets/fonts/    Cascadia Mono (SIL Open Font License, see OFL.txt)
+assets/icon/     the app icon (icon.svg is the source, icon.png the raster all platform icons are made from)
 ```
-
-`npm run typecheck` checks the types; `npm run build` bundles without starting the app.
 
 ## Credits
 
-- Tags and covers are read with [music-metadata](https://github.com/Borewit/music-metadata).
+- Tags and covers are read with [audio_metadata_reader](https://pub.dev/packages/audio_metadata_reader); audio plays through [flutter_soloud](https://pub.dev/packages/flutter_soloud).
 - The online search follows the approach of [Echolite](https://github.com/WilliamSchack/Echolite): find the track on Spotify's public page, match it on YouTube Music, fetch with yt-dlp. The code here is written from scratch.
 - The lyrics and cinema views take their cues from the Spicy Lyrics and Beautiful Lyrics extensions for Spicetify, and the hazy window style from the Hazy theme.

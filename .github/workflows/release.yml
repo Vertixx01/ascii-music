@@ -1,6 +1,6 @@
 name: Release
 
-# Push a tag like v1.0.1 to build installers and attach them to a GitHub release.
+# Push a tag like v1.0.1 to build every platform and attach the builds to a GitHub release.
 on:
   push:
     tags: ['v*']
@@ -9,50 +9,55 @@ permissions:
   contents: write
 
 jobs:
-  installers:
-    name: Installer (${{ matrix.os }})
+  build:
+    name: Build (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         include:
           - os: windows-latest
-            npm_os: win32
-            flag: --win
+            target: windows
           - os: macos-latest
-            npm_os: darwin
-            flag: --mac
+            target: macos
           - os: ubuntu-latest
-            npm_os: linux
-            flag: --linux
-    env:
-      # The project's .npmrc pins os=win32; each runner installs for its own system.
-      npm_config_os: ${{ matrix.npm_os }}
-      # The macOS build is not code-signed.
-      CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+            target: linux
+          - os: ubuntu-latest
+            target: apk
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: npm
-      - run: npm ci
-      - run: npm run typecheck
-      - run: npm run build
-      # Naming this repository as the update source is what lets the installed app find new releases.
-      # bash on every runner: PowerShell splits arguments like -c.publish.repo=x at the dot.
+      # The app compares its own version with the tag, so they must agree.
       - shell: bash
-        run: >
-          npx electron-builder ${{ matrix.flag }} --publish never
-          -c.publish.provider=github
-          -c.publish.owner=${{ github.repository_owner }}
-          -c.publish.repo=${{ github.event.repository.name }}
+        run: |
+          tag="${GITHUB_REF_NAME#v}"
+          grep -q "^version: $tag+" pubspec.yaml || { echo "pubspec.yaml version is not $tag"; exit 1; }
+          grep -q "appVersion = '$tag'" lib/services/files.dart || { echo "appVersion is not $tag"; exit 1; }
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: 3.38.6
+          cache: true
+      - if: matrix.target == 'linux'
+        run: sudo apt-get update && sudo apt-get install -y clang cmake ninja-build pkg-config libgtk-3-dev
+      - if: matrix.target == 'apk'
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - run: flutter pub get
+      - run: flutter build ${{ matrix.target }} --release
+      - name: Package
+        shell: bash
+        run: |
+          name="ascii-music-${GITHUB_REF_NAME}"
+          case "${{ matrix.target }}" in
+            windows) (cd build/windows/x64/runner/Release && 7z a "$GITHUB_WORKSPACE/$name-windows.zip" .) ;;
+            macos)   ditto -c -k --keepParent build/macos/Build/Products/Release/ascii_music.app "$name-macos.zip" ;;
+            linux)   tar -czf "$name-linux.tar.gz" -C build/linux/x64/release bundle ;;
+            apk)     cp build/app/outputs/flutter-apk/app-release.apk "$name-android.apk" ;;
+          esac
       - uses: softprops/action-gh-release@v2
         with:
           files: |
-            release/*.exe
-            release/*.dmg
-            release/*.AppImage
-            release/*.zip
-            release/*.blockmap
-            release/latest*.yml
+            ascii-music-*.zip
+            ascii-music-*.tar.gz
+            ascii-music-*.apk

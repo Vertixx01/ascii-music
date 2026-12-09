@@ -1,0 +1,41 @@
+name: ascii_music
+description: "Terminal-style music player that turns album covers into audio-reactive ASCII art."
+publish_to: 'none'
+version: 1.0.0+1
+
+environment:
+  sdk: ^3.10.7
+
+dependencies:
+  flutter:
+    sdk: flutter
+  audio_metadata_reader: ^1.8.1
+  crypto: ^3.0.8
+  desktop_drop: ^0.8.4
+  file_picker: ^13.6.0
+  flutter_soloud: ^3.5.4
+  http: ^1.6.0
+  package_info_plus: ^10.2.2
+  path: ^1.9.1
+  path_provider: ^2.1.6
+  permission_handler: ^13.0.2
+  shared_preferences: ^2.5.5
+  url_launcher: ^6.3.2
+  window_manager: ^0.5.2
+  xml: ^6.6.1
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^6.0.0
+
+flutter:
+  uses-material-design: false
+  assets:
+    # The window icon on Linux; the other systems take theirs from the platform folders.
+    - assets/icon/icon_256.png
+  fonts:
+    # Cascadia Mono, SIL Open Font License 1.1 (see assets/fonts/OFL.txt).
+    - family: Cascadia
+      fonts:
+        - asset: assets/fonts/CascadiaMono.ttf
