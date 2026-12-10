@@ -1,0 +1,23 @@
+{
+  "schema": 1,
+  "id": "deep-sea",
+  "name": "Deep sea",
+  "author": "ascii-music",
+  "version": "1.0.0",
+  "description": "Cold blue-green water, the art tinted sea-glass, framed with double borders.",
+  "colors": {
+    "bg": "#04121a",
+    "fg": "#b8dce6",
+    "bright": "#eafaff",
+    "dim": "#6f98a6",
+    "rule": "#163542",
+    "hover": "#0a1f29",
+    "accent": "#3fd6c6",
+    "heart": "#ff7aa8"
+  },
+  "art": {
+    "tint": "#5fe0d0",
+    "ramp": " .,:;il1tfjxzcvuXJCQ0Z8@"
+  },
+  "borders": "double"
+}

@@ -22,7 +22,8 @@ extension on ToolName {
 const _unsupported = 'yt-dlp and ffmpeg run on Windows, macOS and Linux, so this is not available on this device.';
 
 /// Runs a program without a shell, so nothing in the arguments is interpreted. Fails with its last line.
-Future<String> run(String program, List<String> args, Duration timeout, {void Function(IOSink stdin)? feed}) async {
+/// Returns what the program printed: stdout, or stderr with [errors] (ffmpeg reports there).
+Future<String> run(String program, List<String> args, Duration timeout, {void Function(IOSink stdin)? feed, bool errors = false}) async {
   final process = await Process.start(program, args, runInShell: false);
   final out = StringBuffer();
   final err = StringBuffer();
@@ -48,7 +49,7 @@ Future<String> run(String program, List<String> args, Duration timeout, {void Fu
     final last = lines.isEmpty ? '$program failed ($code).' : lines.last;
     throw FriendlyError(last.length > 200 ? last.substring(0, 200) : last);
   }
-  return out.toString();
+  return errors ? err.toString() : out.toString();
 }
 
 bool _isMissing(Object error) => error is ProcessException && (error.errorCode == 2 || error.errorCode == 0 && error.message.contains('No such file'));
@@ -92,7 +93,7 @@ Future<String?> _lookUp(ToolName name) async {
 }
 
 /// Runs yt-dlp or ffmpeg from wherever it is found.
-Future<String> tool(ToolName name, List<String> args, Duration timeout, {void Function(IOSink stdin)? feed}) async {
+Future<String> tool(ToolName name, List<String> args, Duration timeout, {void Function(IOSink stdin)? feed, bool errors = false}) async {
   if (!isDesktop) throw const FriendlyError(_unsupported, code: 'UNSUPPORTED');
   final program = await toolPath(name);
   if (program == null) throw FriendlyError('${name.command} was not found.', code: 'MISSING');
@@ -105,7 +106,7 @@ Future<String> tool(ToolName name, List<String> args, Duration timeout, {void Fu
     full = ['--ignore-config', ...full];
   }
   try {
-    return await run(program, full, timeout, feed: feed);
+    return await run(program, full, timeout, feed: feed, errors: errors);
   } on ProcessException catch (error) {
     if (_isMissing(error)) throw FriendlyError('${name.command} was not found.', code: 'MISSING');
     rethrow;

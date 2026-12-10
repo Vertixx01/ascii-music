@@ -115,6 +115,7 @@ class MenuBox extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final palette = Palette.of(context);
+    final c = palette.colors;
     var n = 0;
     final rows = <Widget>[];
     for (final section in menu.sections) {
@@ -130,14 +131,13 @@ class MenuBox extends StatelessWidget {
             onEnter: () => menu.select(at),
             onTap: () {
               menu.select(at);
-              // A stepper row is changed with its own - and + so a click can't only ever go up.
               if (!item.stepper) menu.activate(1);
             },
             padding: EdgeInsets.only(left: 4 * Ui.ch, right: 2 * Ui.ch),
             child: Row(children: [
-              Expanded(child: Txt(item.label, color: selected ? Ui.bright : Ui.fg)),
+              Expanded(child: Txt(item.label, color: selected ? c.bright : c.fg)),
               SizedBox(width: Ui.ch),
-              Txt(value, color: value == 'off' ? Ui.dim : palette.accent, ellipsis: false),
+              Txt(value, color: value == 'off' ? c.dim : palette.accent, ellipsis: false),
               SizedBox(width: Ui.ch),
               SizedBox(
                 width: 4 * Ui.ch,
@@ -152,7 +152,7 @@ class MenuBox extends StatelessWidget {
                             },
                           ),
                       ])
-                    : Txt(item.key == null ? '' : (item.key == ' ' ? 'space' : item.key!), color: Ui.dim, align: TextAlign.right),
+                    : Txt(item.key == null ? '' : (item.key == ' ' ? 'space' : item.key!), color: c.dim, align: TextAlign.right),
               ),
             ]),
           ),
@@ -166,7 +166,9 @@ class MenuBox extends StatelessWidget {
           child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: rows),
         ),
       ),
-      const Hints([('↑↓', 'move'), ('enter', 'select'), ('←→', 'change'), ('esc', 'close')]),
+      ActionBar([
+        ActionButton('close', keyName: 'esc', onTap: menu.close),
+      ]),
     ]);
   }
 }
@@ -185,7 +187,9 @@ class _StepButtonState extends State<_StepButton> {
 
   @override
   Widget build(BuildContext context) {
-    final accent = Palette.of(context).accent;
+    final palette = Palette.of(context);
+    final c = palette.colors;
+    final accent = palette.accent;
     return MouseRegion(
       cursor: SystemMouseCursors.click,
       onEnter: (_) => setState(() => _hovered = true),
@@ -196,7 +200,7 @@ class _StepButtonState extends State<_StepButton> {
           width: 2 * Ui.ch,
           color: _hovered ? accent : null,
           alignment: Alignment.center,
-          child: Txt(widget.label, color: _hovered ? Ui.bg : Ui.fg, ellipsis: false),
+          child: Txt(widget.label, color: _hovered ? c.bg : c.fg, ellipsis: false),
         ),
       ),
     );

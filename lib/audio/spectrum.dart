@@ -40,6 +40,10 @@ class Spectrum {
   final _smoothed = Float64List(bins);
   final _bytes = Uint8List(bins);
 
+  /// Level of the bass (about 40–170 Hz) in the last window, in dB and never clipped: loud
+  /// recordings hold the byte levels at the top, so beats are found from this instead.
+  double bassDb = _minDb;
+
   void reset() => _smoothed.fillRange(0, bins, 0);
 
   /// @param samples the latest output samples (channels summed)
@@ -72,6 +76,11 @@ class Spectrum {
     }
     // The window covers a quarter of the transform: scale as if it filled it.
     const norm = 1 / _windowSize;
+    var bassPower = 0.0;
+    for (var k = 1; k <= 4; k++) {
+      bassPower += (_re[k] * _re[k] + _im[k] * _im[k]) * norm * norm;
+    }
+    bassDb = bassPower > 1e-10 ? 10 * math.log(bassPower / 4) / math.ln10 : _minDb;
     for (var k = 0; k < bins; k++) {
       final magnitude = math.sqrt(_re[k] * _re[k] + _im[k] * _im[k]) * norm;
       final value = _smoothed[k] = _smoothing * _smoothed[k] + (1 - _smoothing) * magnitude;

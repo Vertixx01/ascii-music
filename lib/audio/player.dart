@@ -23,6 +23,9 @@ class _Deck {
   String played = '';
   double length = 0;
 
+  /// Loudness levelling for this track, as a linear gain on top of the volume.
+  double level = 1;
+
   bool get loaded => source != null;
 }
 
@@ -32,9 +35,10 @@ class _Deck {
 class Player {
   Player(this._volume);
 
-  final _soloud = SoLoud.instance;
+  late final _soloud = SoLoud.instance;
   final _decks = [_Deck(), _Deck()];
   late _Deck _active = _decks[0];
+  bool _initialized = false;
 
   /// The deck playing the previous track while it fades out.
   _Deck? _outgoing;
@@ -54,18 +58,31 @@ class Player {
   Timer? _watch;
 
   final _ended = StreamController<void>.broadcast();
+  final _advanced = StreamController<String>.broadcast();
+
+  /// The deck holding the next track, loaded and paused, for a gapless start.
+  _Deck? _queued;
+  Timer? _handoverTimer;
   final _paused = StreamController<void>.broadcast();
 
   /// The current track reached its end.
   Stream<void> get onEnded => _ended.stream;
 
+  /// The track prepared with [prepareNext] took over, gaplessly, as the last one ended.
+  Stream<String> get onAdvanced => _advanced.stream;
+
   /// Playback was paused (by the listener or a sleep timer).
   Stream<void> get onPause => _paused.stream;
+
+  /// True while ffmpeg is converting an unsupported format (e.g. M4A/AAC) before playback.
+  final decoding = ValueNotifier<bool>(false);
+  int _seekToken = 0;
 
   Future<void> init() async {
     await _soloud.init(channels: Channels.stereo);
     _soloud.setVisualizationEnabled(true);
     _wave = AudioData(GetSamplesKind.wave);
+    _initialized = true;
     _applyGain();
     _applyEq();
     // Notices the end of a track even while the window is hidden and no frames are drawn.
@@ -74,15 +91,29 @@ class Player {
 
   void dispose() {
     _watch?.cancel();
+    _outgoingTimer?.cancel();
+    _handoverTimer?.cancel();
+    decoding.dispose();
+    unawaited(_ended.close());
+    unawaited(_advanced.close());
+    unawaited(_paused.close());
+    if (!_initialized) return;
+    _initialized = false;
     _wave.dispose();
     _soloud.deinit();
   }
 
-  bool _valid(_Deck deck) => deck.handle != null && _soloud.getIsValidVoiceHandle(deck.handle!);
+  bool _valid(_Deck deck) => _initialized && deck.handle != null && _soloud.getIsValidVoiceHandle(deck.handle!);
 
   void _checkEnded() {
     final deck = _active;
     if (!deck.loaded || !_wantPlaying || _endedSent) return;
+    // In the last moments of the track, time the next one's start to the end precisely.
+    final queued = _queued;
+    if (queued != null && _handoverTimer == null && _valid(deck) && !_soloud.getPause(deck.handle!)) {
+      final left = (deck.length - time) / _rate;
+      if (left < 0.25) _handoverTimer = Timer(Duration(microseconds: math.max(0, (left * 1e6).round() - 4000)), _handover);
+    }
     if (deck.handle != null && !_valid(deck)) {
       _endedSent = true;
       _wantPlaying = false;
@@ -96,7 +127,7 @@ class Player {
   double get _gain => _muted || _volume <= 0 ? 1e-5 : _volume * _volume;
 
   void _applyGain() {
-    if (!_soloud.isInitialized || _fadingOut) return;
+    if (!_initialized || !_soloud.isInitialized || _fadingOut) return;
     _soloud.setGlobalVolume(_gain);
   }
 
@@ -119,7 +150,7 @@ class Player {
   }
 
   void _applyRate() {
-    if (!_soloud.isInitialized) return;
+    if (!_initialized || !_soloud.isInitialized) return;
     for (final deck in _decks) {
       if (_valid(deck)) _soloud.setRelativePlaySpeed(deck.handle!, _rate);
     }
@@ -158,7 +189,7 @@ class Player {
   }
 
   void _applyEq() {
-    if (!_soloud.isInitialized) return;
+    if (!_initialized || !_soloud.isInitialized) return;
     final filter = _soloud.filters.equalizerFilter;
     if (_eq.every((db) => db == 0)) {
       // Flat: leave the signal untouched rather than passing it through the filter.
@@ -186,13 +217,88 @@ class Player {
     deck.path = '';
     deck.played = '';
     deck.length = 0;
-    if (source != null) {
+    if (_initialized && source != null) {
       try {
         await _soloud.disposeSource(source);
       } catch (_) {
         // Already gone.
       }
     }
+  }
+
+  /// Starts the queued deck as the active one ends.
+  void _handover() {
+    _handoverTimer = null;
+    final queued = _queued;
+    final leaving = _active;
+    if (queued == null || !_valid(queued) || !_wantPlaying) return;
+    _queued = null;
+    _soloud.setVolume(queued.handle!, queued.level);
+    _soloud.setPause(queued.handle!, false);
+    _active = queued;
+    _endedSent = false;
+    // The old deck has a few milliseconds left at most: let them play, then free it.
+    Timer(const Duration(milliseconds: 300), () {
+      if (leaving != _active && leaving != _queued && leaving != _outgoing) {
+        _stopDeck(leaving);
+        unawaited(_empty(leaving));
+      }
+    });
+    _advanced.add(queued.path);
+  }
+
+  /// Forgets the prepared next track.
+  void cancelNext() {
+    _handoverTimer?.cancel();
+    _handoverTimer = null;
+    final deck = _queued;
+    _queued = null;
+    if (deck != null && deck != _active && deck != _outgoing) {
+      _stopDeck(deck);
+      unawaited(_empty(deck));
+    }
+  }
+
+  /// Path of the track waiting for a gapless start, or ''.
+  String get preparedNext => _queued?.path ?? '';
+
+  /// Loads [file] on the idle deck, paused, so it can start the instant the current track ends.
+  Future<void> prepareNext(String file, {double level = 1}) {
+    final run = _loading.then((_) async {
+      if (_queued?.path == file) return;
+      cancelNext();
+      if (_outgoing != null || _active.path == file || !_active.loaded) return;
+      final deck = _decks[0] == _active ? _decks[1] : _decks[0];
+      _stopDeck(deck);
+      await _empty(deck);
+      var played = file;
+      AudioSource source;
+      try {
+        source = await _open(file);
+      } catch (_) {
+        played = await _decoded(file);
+        source = await _open(played);
+      }
+      deck
+        ..source = source
+        ..path = file
+        ..played = played
+        ..level = level
+        ..length = _soloud.getLength(source).inMicroseconds / 1e6;
+      deck.handle = await _soloud.play(source, paused: true, volume: level);
+      _soloud.setRelativePlaySpeed(deck.handle!, _rate);
+      _queued = deck;
+    });
+    _loading = run.then<void>((_) {}, onError: (_) {});
+    return run;
+  }
+
+  /// Sets the levelling gain of the playing track, fading to it over [fade] seconds.
+  void setLevel(double level, {double fade = 1.5}) {
+    final deck = _active;
+    deck.level = level;
+    if (!_valid(deck)) return;
+    _soloud.fadeVolume(deck.handle!, level, Duration(milliseconds: (fade * 1000).round()));
   }
 
   void _dropOutgoing() {
@@ -222,10 +328,15 @@ class Player {
     await dir.create(recursive: true);
     final out = p.join(dir.path, '$key.flac');
     if (!await exists(out)) {
-      final partial = '$out.part.flac';
-      await tool(ToolName.ffmpeg, ['-y', '-loglevel', 'error', '-i', file, '-map', '0:a:0', '-c:a', 'flac', partial], const Duration(minutes: 3));
-      await File(partial).rename(out);
-      unawaited(_trimDecoded(dir, keep: out));
+      decoding.value = true;
+      try {
+        final partial = '$out.part.flac';
+        await tool(ToolName.ffmpeg, ['-y', '-loglevel', 'error', '-i', file, '-map', '0:a:0', '-c:a', 'flac', partial], const Duration(minutes: 3));
+        await File(partial).rename(out);
+        unawaited(_trimDecoded(dir, keep: out));
+      } finally {
+        decoding.value = false;
+      }
     }
     return out;
   }
@@ -248,13 +359,15 @@ class Player {
 
   /// Loads a track. With [fade] seconds, the playing track keeps going and crosses into this one
   /// at the next [play]; 0 replaces it at once.
-  Future<void> load(String file, {double fade = 0}) {
-    final run = _loading.then((_) => _load(file, fade));
+  Future<void> load(String file, {double fade = 0, double level = 1}) {
+    final run = _loading.then((_) => _load(file, fade, level));
     _loading = run.then<void>((_) {}, onError: (_) {});
     return run;
   }
 
-  Future<void> _load(String file, double fade) async {
+  Future<void> _load(String file, double fade, double level) async {
+    if (!_initialized) return;
+    cancelNext();
     // The engine holds one source per file: a track that is still loaded is let go first.
     for (final deck in _decks) {
       if (deck.path == file) {
@@ -298,9 +411,10 @@ class Player {
       ..source = source
       ..path = file
       ..played = played
+      ..level = level
       ..length = _soloud.getLength(source).inMicroseconds / 1e6;
     // Ready at the start, silent and paused, so seeking before play works.
-    deck.handle = await _soloud.play(source, paused: true, volume: 1);
+    deck.handle = await _soloud.play(source, paused: true, volume: level);
     _soloud.setRelativePlaySpeed(deck.handle!, _rate);
   }
 
@@ -313,6 +427,7 @@ class Player {
 
   /// Stops playback and forgets the current track.
   Future<void> unload() async {
+    cancelNext();
     _dropOutgoing();
     _stopDeck(_active);
     await _empty(_active);
@@ -329,7 +444,7 @@ class Player {
     if (!deck.loaded) return;
     if (!_valid(deck)) {
       // The track ran out: start it over.
-      deck.handle = await _soloud.play(deck.source!, paused: true, volume: 1);
+      deck.handle = await _soloud.play(deck.source!, paused: true, volume: deck.level);
       _soloud.setRelativePlaySpeed(deck.handle!, _rate);
     }
     final handle = deck.handle!;
@@ -337,7 +452,7 @@ class Player {
     _pendingFade = 0;
     if (fade > 0) {
       _soloud.setVolume(handle, 0);
-      _soloud.fadeVolume(handle, 1, Duration(milliseconds: (fade * 1000).round()));
+      _soloud.fadeVolume(handle, deck.level, Duration(milliseconds: (fade * 1000).round()));
       final leaving = _outgoing;
       if (leaving != null && _outgoingTimer == null && _valid(leaving)) {
         _soloud.fadeVolume(leaving.handle!, 0, Duration(milliseconds: (fade * 1000).round()));
@@ -346,7 +461,7 @@ class Player {
         _dropOutgoing();
       }
     } else {
-      _soloud.setVolume(handle, 1);
+      _soloud.setVolume(handle, deck.level);
       // A fade that never started (the track was swapped again first) ends here.
       if (_outgoing != null && _outgoingTimer == null) _dropOutgoing();
     }
@@ -358,6 +473,8 @@ class Player {
   void pause() {
     // A track fading out under this one stops with it.
     _dropOutgoing();
+    _handoverTimer?.cancel();
+    _handoverTimer = null;
     final deck = _active;
     if (_valid(deck)) _soloud.setPause(deck.handle!, true);
     if (_wantPlaying) {
@@ -390,15 +507,23 @@ class Player {
   }
 
   void seek(double seconds) {
+    _handoverTimer?.cancel();
+    _handoverTimer = null;
     final deck = _active;
     if (!deck.loaded || duration <= 0) return;
     final target = seconds.clamp(0, math.max(0, duration - 0.05)).toDouble();
+    final token = ++_seekToken;
     if (!_valid(deck)) {
       // Ended: put the track back, paused, at the new place.
       unawaited(() async {
-        deck.handle = await _soloud.play(deck.source!, paused: true, volume: 1);
-        _soloud.setRelativePlaySpeed(deck.handle!, _rate);
-        _soloud.seek(deck.handle!, Duration(microseconds: (target * 1e6).round()));
+        final handle = await _soloud.play(deck.source!, paused: true, volume: deck.level);
+        if (token != _seekToken || _active != deck || !deck.loaded) {
+          unawaited(_soloud.stop(handle));
+          return;
+        }
+        deck.handle = handle;
+        _soloud.setRelativePlaySpeed(handle, _rate);
+        _soloud.seek(handle, Duration(microseconds: (target * 1e6).round()));
         _endedSent = false;
       }());
       return;
@@ -416,8 +541,11 @@ class Player {
     }
     _dropOutgoing();
     pause();
-    _soloud.setGlobalVolume(_gain);
+    _applyGain();
   }
+
+  /// Unclipped bass level of the last [levels] call, in dB.
+  double get bassDb => _spectrum.bassDb;
 
   /// Current spectrum as 512 bytes (0..255 per bin), or null while nothing is playing.
   Uint8List? levels() {
@@ -428,8 +556,9 @@ class Player {
     try {
       _wave.updateSamples();
       final samples = _wave.getAudioData();
-      final gain = math.max(1e-5, _soloud.getGlobalVolume());
-      return _spectrum.analyse(samples, 1 / (gain * 2));
+      final gain = math.max(1e-5, _soloud.getGlobalVolume() * _active.level);
+      final scale = math.min(50000.0, 1 / (gain * 2));
+      return _spectrum.analyse(samples, scale);
     } catch (error) {
       if (kDebugMode) debugPrint('levels: $error');
       return null;

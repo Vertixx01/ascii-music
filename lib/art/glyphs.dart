@@ -9,7 +9,7 @@ const monoFamily = 'Cascadia';
 
 /// Every glyph the art draws, rendered once in white, so a frame is one atlas draw.
 class GlyphAtlas {
-  GlyphAtlas._(this.image, this.fontPx, this.dpr, this.cellW, this.cellH, this._slotW, this._slotH, this._index);
+  GlyphAtlas._(this.image, this.fontPx, this.dpr, this.cellW, this.cellH, this._slotW, this._slotH, this._index, this.brailleBase);
 
   final ui.Image image;
   final double fontPx;
@@ -22,7 +22,14 @@ class GlyphAtlas {
   final double _slotH;
   final Map<String, int> _index;
 
+  /// Index of U+2800 (the empty braille cell), or -1 when the atlas has no braille.
+  /// Pattern `p` (bit 0 = dot 1 … bit 7 = dot 8) is glyph `brailleBase + p`.
+  final int brailleBase;
+
+  bool get braille => brailleBase >= 0;
+
   static const _extra = '*+';
+  static const _perRow = 64;
 
   /// Width of one character of the monospace face at [fontPx].
   static double measure(double fontPx) {
@@ -35,10 +42,14 @@ class GlyphAtlas {
     return width;
   }
 
-  static Future<GlyphAtlas> build(double fontPx, double dpr) async {
+  static Future<GlyphAtlas> build(double fontPx, double dpr, {bool braille = false}) async {
     final cellW = measure(fontPx);
     final cellH = fontPx * lineHeight;
-    final chars = ramp + _extra;
+    final base = ramp.length + _extra.length;
+    final chars = [
+      for (final c in (ramp + _extra).split('')) c,
+      if (braille) for (var p = 0; p < 256; p++) String.fromCharCode(0x2800 + p),
+    ];
     final slotW = (cellW * dpr).ceilToDouble() + 2;
     final slotH = (cellH * dpr).ceilToDouble() + 2;
     final recorder = ui.PictureRecorder();
@@ -49,22 +60,26 @@ class GlyphAtlas {
       final char = chars[n];
       index.putIfAbsent(char, () => n);
       final painter = TextPainter(text: TextSpan(text: char, style: style), textDirection: TextDirection.ltr)..layout();
-      painter.paint(canvas, Offset(n * slotW + 1, 1));
+      painter.paint(canvas, Offset((n % _perRow) * slotW + 1, (n ~/ _perRow) * slotH + 1));
       painter.dispose();
     }
     final picture = recorder.endRecording();
-    final image = await picture.toImage((chars.length * slotW).ceil(), slotH.ceil());
+    final columns = chars.length < _perRow ? chars.length : _perRow;
+    final lines = (chars.length + _perRow - 1) ~/ _perRow;
+    final image = await picture.toImage((columns * slotW).ceil(), (lines * slotH).ceil());
     picture.dispose();
-    return GlyphAtlas._(image, fontPx, dpr, cellW, cellH, slotW, slotH, index);
+    return GlyphAtlas._(image, fontPx, dpr, cellW, cellH, slotW, slotH, index, braille ? base : -1);
   }
 
   /// Writes the atlas rectangle of glyph [char] into [rects] at sprite [n].
   void rectFor(int glyph, List<double> rects, int n) {
     final o = n * 4;
-    rects[o] = glyph * _slotW;
-    rects[o + 1] = 0;
-    rects[o + 2] = glyph * _slotW + _slotW;
-    rects[o + 3] = _slotH;
+    final left = (glyph % _perRow) * _slotW;
+    final top = (glyph ~/ _perRow) * _slotH;
+    rects[o] = left;
+    rects[o + 1] = top;
+    rects[o + 2] = left + _slotW;
+    rects[o + 3] = top + _slotH;
   }
 
   int indexOf(String char) => _index[char] ?? 0;

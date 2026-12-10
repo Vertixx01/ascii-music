@@ -12,27 +12,45 @@ import 'package:permission_handler/permission_handler.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import '../art/ascii_view.dart';
+import '../art/recap_card.dart';
 import '../audio/player.dart';
 import '../core/lyrics.dart';
 import '../core/models.dart';
+import '../core/plugin_pack.dart';
+import '../core/pool.dart';
 import '../core/settings.dart';
+import '../core/stats.dart';
+import '../core/theme_pack.dart';
 import '../services/dialogs.dart' as dialogs;
+import '../services/discord.dart';
 import '../services/files.dart' as files;
+import '../services/loudness.dart';
+import '../services/marketplace.dart';
+import '../services/media_session.dart';
 import '../services/online.dart' as online;
 import '../services/paths.dart';
 import '../services/recorder.dart';
+import '../services/scrobble.dart';
+import '../services/spotify_plugin.dart';
 import '../services/tools.dart' as tools;
 import '../services/updater.dart' as updater;
 import '../ui/keys.dart';
 import '../ui/panels/about.dart';
+import '../ui/panels/connections.dart';
 import '../ui/panels/equalizer.dart';
 import '../ui/panels/help.dart';
 import '../ui/panels/library.dart';
 import '../ui/panels/menu.dart';
 import '../ui/panels/online.dart';
 import '../ui/panels/playlists.dart';
+import '../ui/panels/plugins.dart';
+import '../ui/panels/spotify.dart';
+import '../ui/panels/themes.dart';
 import '../ui/panels/tour.dart';
+import '../ui/theme.dart' show Ui;
 import '../ui/widgets.dart' show clockTime;
+import 'downloads.dart';
+import 'shortcuts.dart';
 import 'window.dart';
 
 const _sleeps = <Object>['off', 15, 30, 45, 60, 'track'];
@@ -41,6 +59,7 @@ const _skipFade = 0.3;
 
 /// Queue thumbnails are tiny on purpose: shown at twice their size, they stay blocky like the art.
 const _thumbPx = 18;
+const _maxThumbs = 80;
 
 String onOff(bool on) => on ? 'on' : 'off';
 
@@ -78,8 +97,9 @@ class AppController extends ChangeNotifier {
   bool peek = false;
   Timer? _peekTimer;
 
-  /// Cover thumbnails for the queue, keyed by file path.
+  /// Cover thumbnails for the queue, keyed by file path (LRU bounded to [_maxThumbs]).
   final thumbs = <String, ui.Image>{};
+  final _thumbLoading = <String>{};
 
   /// Shuffle bookkeeping: what has been played this round, and the path back.
   final _played = <QueueItem>{};
@@ -90,8 +110,21 @@ class AppController extends ChangeNotifier {
   String artistLine = '';
   bool showEmpty = true;
 
-  String toastText = '';
+  /// Scoped toast state so showing/clearing a toast never rebuilds the whole screen.
+  final toastNotifier = ValueNotifier<String>('');
+  String get toastText => toastNotifier.value;
   Timer? _toastTimer;
+
+  /// Scoped download progress state.
+  final downloads = DownloadTracker();
+  DownloadProgress? get download => downloads.current;
+  bool get downloading => downloads.active;
+
+  /// Notified whenever a lazy queue thumbnail completes.
+  final thumbNotifier = ChangeNotifier();
+
+  /// Active mobile WebView login request when on Android/iOS.
+  final mobileWebRequest = ValueNotifier<SpotifyMobileWebRequest?>(null);
 
   Folders folders = const Folders(music: '', download: '');
   Tools? tools_;
@@ -105,9 +138,39 @@ class AppController extends ChangeNotifier {
   String sleepText = '';
   bool _crossfading = false;
   int _resetArmed = 0;
+  bool get resetArmed => _resetArmed > 0;
   Timer? _resetTimer;
   Timer? _tick;
   Timer? _persistTimer;
+
+  /// The track on the system's media controls (media keys, lock screen, Now Playing).
+  MediaSession? mediaSession;
+
+  final loudness = LoudnessCache();
+
+  /// Play counts and skips, for smart playlists and the monthly recap.
+  PlayStats? stats;
+
+  /// Seconds of the current track heard so far, and whether it has been counted as a play.
+  double _heard = 0;
+  bool _counted = false;
+
+  /// Scrobbling to ListenBrainz and Last.fm; null until started.
+  Scrobbler? scrobbler;
+  DiscordPresence? _discord;
+
+  /// The playing track's details, and when it started (seconds since the epoch), for Discord/scrobbling.
+  TrackInfo? _nowInfo;
+  int _nowStarted = 0;
+  bool? _discordPlaying;
+  String _discordTrackPath = '';
+  double _discordRate = 1;
+  double _discordLastPos = -1;
+
+  /// Under shuffle, the track picked to come next, so the gapless preload and [next] agree.
+  QueueItem? _shuffleNext;
+  bool _preparing = false;
+  bool _started = false;
 
   final queueSearch = TextEditingController();
   final queueSearchFocus = FocusNode();
@@ -115,8 +178,8 @@ class AppController extends ChangeNotifier {
   final queueKeys = <QueueItem, GlobalKey>{};
   final queueScroll = ScrollController();
 
-  late final Menu menu;
-  late final Menu settingsMenu;
+  late Menu menu;
+  late Menu settingsMenu;
   late final HelpPanel help;
   late final Tour tour;
   late final About about;
@@ -124,21 +187,37 @@ class AppController extends ChangeNotifier {
   late final Equalizer equalizer;
   late final Playlists playlists;
   late final Library library;
+  late final Connections connections;
+  late final ThemesPanel themes;
+  late final PluginsPanel pluginsPanel;
+  late final SpotifyPanel spotifyPanel;
+
+  /// Installed themes/plugins, and where to find more.
+  late final ThemeStore themeStore;
+  late final Marketplace marketplace;
+  late final PluginStore pluginStore;
+  late final PluginMarketplace pluginMarketplace;
+  bool pluginStoreReady = false;
   late final List<Panel> panels;
 
   // ---------- helpers ----------
 
   void toast(String message) {
-    toastText = message;
+    toastNotifier.value = message;
     _toastTimer?.cancel();
     _toastTimer = Timer(const Duration(milliseconds: 1800), () {
-      toastText = '';
-      notifyListeners();
+      toastNotifier.value = '';
     });
-    notifyListeners();
   }
 
   void changed() => notifyListeners();
+
+  // ---------- playlist downloads ----------
+
+  DownloadProgress? startDownload(String name, int total) => downloads.start(name, total);
+  void downloadStep(String title, {required bool ok}) => downloads.step(title, ok: ok);
+  void finishDownload() => downloads.finish();
+  void dismissDownload() => downloads.dismiss();
 
   String folderName(String folder) => folder.isNotEmpty ? (baseName(folder).isNotEmpty ? baseName(folder) : folder) : 'not set';
 
@@ -151,6 +230,7 @@ class AppController extends ChangeNotifier {
   /// Pushes the current settings into the view, player, window and buttons, then saves them.
   void applySettings() {
     view.setVisual(settings.visual);
+    view.setGlyphSet(settings.glyphSet);
     view.setTheme(settings.theme);
     view.setFontSize(settings.fontPx);
     view.setIntensity(settings.intensity);
@@ -177,6 +257,7 @@ class AppController extends ChangeNotifier {
     settings.shuffle = !settings.shuffle;
     _played.clear();
     _history.clear();
+    _shuffleNext = null;
     applySettings();
     toast('shuffle ${onOff(settings.shuffle)}');
   }
@@ -193,14 +274,26 @@ class AppController extends ChangeNotifier {
     toast('visual ${settings.visual}');
   }
 
+  void cycleGlyphs([int dir = 1]) {
+    settings.glyphSet = step(glyphSets, settings.glyphSet, dir);
+    applySettings();
+    toast('drawn with ${settings.glyphSet}');
+  }
+
   void cycleLook([int dir = 1]) {
     settings.look = step(looks, settings.look, dir);
     applySettings();
     toast('window style ${settings.look}');
   }
 
+  /// Switches to a theme by id: a built-in one or one installed from the marketplace.
+  void setTheme(String id) {
+    settings.theme = ThemeRegistry.has(id) ? id : 'cover';
+    applySettings();
+  }
+
   void cycleTheme([int dir = 1]) {
-    settings.theme = step(themes.keys.toList(), settings.theme, dir);
+    settings.theme = step([for (final pack in ThemeRegistry.all) pack.id], settings.theme, dir);
     applySettings();
     toast('theme ${settings.theme}');
   }
@@ -231,7 +324,6 @@ class AppController extends ChangeNotifier {
       if (ambient) toggleAmbient();
       closePanels();
     }
-    // Mini mode is always on top; re-read the window's state once it has switched.
     unawaited(window.setMini(mini).then((_) => applySettings()));
     if (mini) toast('mini mode, press i to exit');
     notifyListeners();
@@ -239,7 +331,6 @@ class AppController extends ChangeNotifier {
 
   /// The colour wash is on in ambient mode and behind the lyrics, otherwise it follows the setting.
   void applyGlow() {
-    // The hazy look and cinema view have the blurred cover behind the art already.
     view.setGlow(cinema || settings.look == 'hazy' ? 0 : (ambient ? 1 : (lyricsOpen ? 0.8 : (settings.glow ? 0.55 : 0))));
   }
 
@@ -291,7 +382,6 @@ class AppController extends ChangeNotifier {
     notifyListeners();
   }
 
-  /// Bumped whenever the lyrics are replaced, so the lyrics view rebuilds its lines.
   int lyricsVersion = 0;
 
   String get lyricsMissing => currentItem == null
@@ -324,7 +414,6 @@ class AppController extends ChangeNotifier {
 
   void toggleLyrics([bool? show]) {
     final next = show ?? !lyricsOpen;
-    // Cinema view always shows the lyrics.
     if (next == lyricsOpen || (cinema && !next)) return;
     lyricsOpen = next;
     if (next) toggleQueue(false);
@@ -346,7 +435,7 @@ class AppController extends ChangeNotifier {
     if (settings.onlineLyrics && currentItem != null && lyrics.kind == LyricKind.none) _lookUpLyrics(currentItem!, _loadToken);
   }
 
-  // ---------- queue ----------
+  // ---------- queue & thumbnails ----------
 
   bool matches(QueueItem item) =>
       filter.isEmpty || '${item.title} ${item.artist} ${baseName(item.path)}'.toLowerCase().contains(filter);
@@ -372,7 +461,6 @@ class AppController extends ChangeNotifier {
       Scrollable.ensureVisible(key.currentContext!, alignmentPolicy: ScrollPositionAlignmentPolicy.keepVisibleAtEnd);
       Scrollable.ensureVisible(key.currentContext!, alignmentPolicy: ScrollPositionAlignmentPolicy.keepVisibleAtStart);
     } else if (queueScroll.hasClients) {
-      // Not built yet (far off screen in the lazy list): jump near it first.
       final shownBefore = queue.take(index).where(matches).length;
       queueScroll.jumpTo((shownBefore * queueRowHeight).clamp(0, queueScroll.position.maxScrollExtent));
       WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -399,6 +487,44 @@ class AppController extends ChangeNotifier {
     persist();
   }
 
+  void _disposeThumbs() {
+    for (final image in thumbs.values) {
+      image.dispose();
+    }
+    thumbs.clear();
+  }
+
+  void _storeThumb(String path, ui.Image image) {
+    // Refresh insertion order for LRU eviction.
+    thumbs.remove(path)?.dispose();
+    thumbs[path] = image;
+    while (thumbs.length > _maxThumbs) {
+      final oldestKey = thumbs.keys.first;
+      // Keep the active track's thumbnail so hazy/cinema backdrop stays sharp.
+      if (oldestKey == currentItem?.path && thumbs.length > 1) {
+        final keep = thumbs.remove(oldestKey)!;
+        thumbs[oldestKey] = keep;
+        continue;
+      }
+      thumbs.remove(oldestKey)?.dispose();
+    }
+    (thumbNotifier as _Signal).ping();
+  }
+
+  /// Lazily decodes a cover thumbnail for a queue row when visible.
+  void requestThumb(String path) {
+    if (thumbs.containsKey(path) || !_thumbLoading.add(path)) return;
+    unawaited(() async {
+      try {
+        final info = await files.readTrack(path);
+        await _makeThumb(info);
+      } catch (_) {
+      } finally {
+        _thumbLoading.remove(path);
+      }
+    }());
+  }
+
   void removeAt(int index) {
     if (index < 0 || index >= queue.length) return;
     final item = queue[index];
@@ -406,6 +532,8 @@ class AppController extends ChangeNotifier {
     final wasPlaying = player.playing;
     queue.removeAt(index);
     _played.remove(item);
+    _history.removeWhere((h) => h == item);
+    if (_shuffleNext == item) _shuffleNext = null;
     queueKeys.remove(item);
     thumbs.remove(item.path)?.dispose();
     selected = math.min(index, queue.length - 1);
@@ -424,10 +552,8 @@ class AppController extends ChangeNotifier {
 
   void clearQueue() {
     queue.clear();
-    for (final image in thumbs.values) {
-      image.dispose();
-    }
-    thumbs.clear();
+    queueKeys.clear();
+    _disposeThumbs();
     stop();
     notifyListeners();
     persist();
@@ -440,6 +566,8 @@ class AppController extends ChangeNotifier {
     unawaited(player.unload());
     current = -1;
     currentItem = null;
+    _nowInfo = null;
+    _shuffleNext = null;
     _setLyrics(noLyrics);
     _played.clear();
     _history.clear();
@@ -467,36 +595,53 @@ class AppController extends ChangeNotifier {
     if (info.duration > 0) item.duration = info.duration;
   }
 
-  /// Reads tags for newly added tracks so the queue shows real titles and lengths.
-  Future<void> _fillTags(List<QueueItem> items) async {
+  /// Hydrates tags for newly added items (skipping thumbnails until visible or playing).
+  Future<void> _fillTags(List<QueueItem> items, {Map<String, LibraryTrack>? cached}) async {
+    var updated = false;
     for (final item in items) {
+      final hit = cached?[item.path];
+      if (hit != null) {
+        item.title = hit.title;
+        item.artist = hit.artist;
+        if (hit.duration > 0) item.duration = hit.duration;
+        updated = true;
+        continue;
+      }
       try {
         final info = await files.readTrack(item.path);
         _applyTags(item, info);
-        await _makeThumb(info);
-        notifyListeners();
+        updated = true;
       } catch (_) {
         // Keep the filename.
       }
     }
+    if (updated) notifyListeners();
   }
 
-  /// [play] starts the first new track when nothing is playing.
-  Future<void> addPaths(List<String> paths, {bool play = true}) async {
+  /// [play] starts the first new track when nothing is playing; [playExisting] jumps to the
+  /// first passed track if it was already queued (used for explicit Open / Open With / drop).
+  Future<void> addPaths(List<String> paths, {bool play = true, bool quiet = false, bool playExisting = false}) async {
+    if (paths.isEmpty) return;
     final known = queue.map((item) => item.path).toSet();
     final added = <QueueItem>[];
     for (final path in paths) {
       if (!known.add(path)) continue;
       added.add(QueueItem(path: path, title: stem(path)));
     }
-    if (added.isEmpty) return;
+    if (added.isEmpty) {
+      if (play && playExisting) {
+        final index = queue.indexWhere((item) => item.path == paths.first);
+        if (index >= 0) await playIndex(index);
+      }
+      return;
+    }
     final first = queue.length;
     queue.addAll(added);
     notifyListeners();
     persist();
     unawaited(_fillTags(added).then((_) => persist()));
-    if (paths.length > 1 || queue.length > added.length) toast('added ${added.length} track${added.length == 1 ? '' : 's'}');
-    if (play && (current < 0 || _ended)) await playIndex(first);
+    if (!quiet && (paths.length > 1 || queue.length > added.length)) toast('added ${added.length} track${added.length == 1 ? '' : 's'}');
+    if (play && (current < 0 || _ended || playExisting)) await playIndex(first);
   }
 
   bool _ended = false;
@@ -516,20 +661,57 @@ class AppController extends ChangeNotifier {
     return dialogs.pickFolder(title, initial);
   }
 
-  /// Sets the folder the player loads at startup, and loads it now.
+  /// Sets the folder the player loads at startup, then looks for the songs already in it.
   Future<void> chooseMusicFolder() async {
+    final previous = folders.music;
     final chosen = await _pickFolder('Choose the folder to play music from', folders.music);
     if (chosen == null) return;
     folders = await files.writeFolder('music', chosen);
     menu.refresh();
     settingsMenu.refresh();
     tour.refresh();
+    if (previous.isNotEmpty && !p.equals(previous, chosen)) _dropFolder(previous, keep: chosen);
+    await scanMusicFolder(play: !tour.isOpen);
+  }
+
+  Future<void> scanMusicFolder({bool play = false}) async {
+    final name = folderName(folders.music);
+    toast('looking for songs in $name…');
     final found = await files.expandPaths([folders.music]);
     if (found.isEmpty) {
-      toast('no audio files in ${folderName(folders.music)}');
-    } else {
-      await addPaths(found);
+      toast('no audio files in $name');
+      return;
     }
+    final before = queue.length;
+    await addPaths(found, play: play, quiet: true);
+    final added = queue.length - before;
+    final songs = '${found.length} song${found.length == 1 ? '' : 's'}';
+    toast(added == found.length ? 'found $songs in $name' : 'found $songs in $name, $added new to the queue');
+    unawaited(
+      files.scanLibrary().then((_) {
+        if (library.isOpen) unawaited(library.scan());
+      }).catchError((_) {}),
+    );
+  }
+
+  void _dropFolder(String folder, {required String keep}) {
+    final gone = queue
+        .where((item) => item != currentItem && p.isWithin(folder, item.path) && !p.isWithin(keep, item.path))
+        .toSet();
+    if (gone.isEmpty) return;
+    queue.removeWhere(gone.contains);
+    _history.removeWhere(gone.contains);
+    if (_shuffleNext != null && gone.contains(_shuffleNext)) _shuffleNext = null;
+    final still = queue.map((item) => item.path).toSet();
+    for (final item in gone) {
+      _played.remove(item);
+      queueKeys.remove(item);
+      if (!still.contains(item.path)) thumbs.remove(item.path)?.dispose();
+    }
+    current = currentItem != null ? queue.indexOf(currentItem!) : -1;
+    selected = math.max(0, math.min(selected, queue.length - 1));
+    notifyListeners();
+    persist();
   }
 
   Future<void> chooseDownloadFolder() async {
@@ -545,13 +727,15 @@ class AppController extends ChangeNotifier {
   /// Swaps the whole queue for another list and starts its first track.
   void replaceQueue(List<QueueItem> items) {
     queue.clear();
+    queueKeys.clear();
+    _disposeThumbs();
     stop();
     queue.addAll(items);
     selected = 0;
     notifyListeners();
     persist();
     unawaited(_fillTags(items).then((_) => persist()));
-    unawaited(playIndex(0));
+    if (items.isNotEmpty) unawaited(playIndex(0));
   }
 
   /// Adds saved items to the end of the queue, skipping tracks that are already in it.
@@ -567,6 +751,7 @@ class AppController extends ChangeNotifier {
 
   /// Queues tracks from the library; with [play], starts the first of them.
   Future<void> addTracks(List<String> paths, bool play) async {
+    if (paths.isEmpty) return;
     await addPaths(paths, play: false);
     final index = queue.indexWhere((item) => item.path == paths.first);
     if (play && index >= 0) await playIndex(index);
@@ -593,7 +778,7 @@ class AppController extends ChangeNotifier {
     if (cover == null) return;
     final small = await thumbnail(cover, _thumbPx);
     cover.dispose();
-    if (small != null) thumbs[info.path] = small;
+    if (small != null) _storeThumb(info.path, small);
   }
 
   void _lookUpLyrics(QueueItem item, int token) {
@@ -602,10 +787,49 @@ class AppController extends ChangeNotifier {
     }).catchError((_) {}));
   }
 
-  Future<void> playIndex(int index, {bool autoplay = true, double position = 0, bool back = false, double? fade}) async {
+  Future<double?> _levelFor(String path, TrackInfo info) async {
+    if (settings.levelling == 'off') return 1;
+    final tag = settings.levelling == 'album' ? (info.albumGain ?? info.trackGain) : info.trackGain;
+    if (tag != null) return linear(gainForReplayGain(tag));
+    final lufs = await loudness.known(path);
+    return lufs == null ? null : linear(gainForLufs(lufs));
+  }
+
+  void _measureLater(String path) {
+    unawaited(loudness.measure(path).then((lufs) {
+      if (lufs == null || settings.levelling == 'off' || currentItem?.path != path) return;
+      if (player.time < 20) player.setLevel(linear(gainForLufs(lufs)));
+    }));
+  }
+
+  /// Puts the levelling setting into effect on the playing track without re-reading tags from disk.
+  Future<void> _applyLevel() async {
+    final item = currentItem;
+    if (item == null || !player.loaded) return;
+    final info = (_nowInfo != null && _nowInfo!.path == item.path) ? _nowInfo! : await files.readTrack(item.path);
+    if (currentItem != item) return;
+    final level = await _levelFor(item.path, info);
+    if (level != null) {
+      player.setLevel(level, fade: 0.5);
+    } else {
+      _measureLater(item.path);
+    }
+  }
+
+  void cycleLevelling([int dir = 1]) {
+    settings.levelling = step(levellings, settings.levelling, dir);
+    applySettings();
+    unawaited(_applyLevel());
+    toast('volume levelling ${settings.levelling}');
+  }
+
+  /// [preloaded]: the player already started this track gaplessly; only the rest catches up.
+  Future<void> playIndex(int index, {bool autoplay = true, double position = 0, bool back = false, double? fade, bool preloaded = false}) async {
     if (index < 0 || index >= queue.length) return;
     final item = queue[index];
     final token = ++_loadToken;
+    _shuffleNext = null;
+    _endListen(item, natural: _ended || preloaded || _crossfading);
     if (currentItem != null && currentItem != item && !back) _history.add(currentItem!);
     _played.add(item);
     current = selected = index;
@@ -615,25 +839,33 @@ class AppController extends ChangeNotifier {
 
     try {
       final info = await files.readTrack(item.path);
-      if (token != _loadToken) return; // another track was chosen meanwhile
+      if (token != _loadToken) return;
       _applyTags(item, info);
-      unawaited(_makeThumb(info).then((_) => notifyListeners()));
-      // A word-timed .ttml file wins over .lrc or embedded lyrics.
+      unawaited(_makeThumb(info));
       final timed = parseTtml(info.ttml);
       _setLyrics(timed.kind == LyricKind.none ? parseLyrics(info.lrc) : timed);
-      await player.load(item.path, fade: autoplay ? (fade ?? _skipFade) : 0);
+      final level = await _levelFor(item.path, info);
       if (token != _loadToken) return;
+      if (!preloaded) await player.load(item.path, fade: autoplay ? (fade ?? _skipFade) : 0, level: level ?? 1);
+      if (token != _loadToken) return;
+      if (level == null) _measureLater(item.path);
       if (info.duration <= 0 && player.duration > 0) item.duration = player.duration;
       if (position > 0) player.seek(position);
       await _showArt(info);
       if (token != _loadToken) return;
+      unawaited(mediaSession?.setTrack(info, duration: item.duration > 0 ? item.duration : player.duration));
+      _nowInfo = info;
+      _nowStarted = DateTime.now().millisecondsSinceEpoch ~/ 1000 - position.round();
+      _discordTrackPath = ''; // force sync on next check
+      final listen = _listenFor(item);
+      if (listen != null && autoplay) unawaited(scrobbler?.nowPlaying(listen));
 
       trackTitle = info.title;
       artistLine = [info.artist, info.album].where((part) => part.isNotEmpty).join(' — ');
       showEmpty = false;
       if (lyrics.kind == LyricKind.none && settings.onlineLyrics) _lookUpLyrics(item, token);
       persist();
-      if (autoplay) await player.play();
+      if (autoplay && !preloaded) await player.play();
       notifyListeners();
     } catch (error) {
       if (token != _loadToken) return;
@@ -657,7 +889,11 @@ class AppController extends ChangeNotifier {
         _played.clear();
         pool = queue.length > 1 ? queue.where((item) => item != currentItem).toList() : [...queue];
       }
-      return queue.indexOf(pool[math.Random().nextInt(pool.length)]);
+      final chosen = _shuffleNext;
+      if (chosen != null && pool.contains(chosen)) return queue.indexOf(chosen);
+      final pick = pool[math.Random().nextInt(pool.length)];
+      _shuffleNext = pick;
+      return queue.indexOf(pick);
     }
     if (current + 1 < queue.length) return current + 1;
     return wrap ? 0 : -1;
@@ -668,20 +904,151 @@ class AppController extends ChangeNotifier {
     if (index >= 0) unawaited(playIndex(index));
   }
 
+  /// Goes to the track before this one (with shuffle on, the one heard before it). Only the first
+  /// track, with nothing before it, starts over instead.
   void previous() {
-    if (player.time > 3) {
+    if (settings.shuffle) {
+      while (_history.isNotEmpty) {
+        final idx = queue.indexOf(_history.removeLast());
+        if (idx >= 0) {
+          unawaited(playIndex(idx, back: true));
+          return;
+        }
+      }
       player.seek(0);
-    } else if (settings.shuffle && _history.isNotEmpty) {
-      unawaited(playIndex(queue.indexOf(_history.removeLast()), back: true));
-    } else if (!settings.shuffle && current > 0) {
+    } else if (current > 0) {
       unawaited(playIndex(current - 1));
     } else {
       player.seek(0);
     }
   }
 
+  void _endListen(QueueItem next, {required bool natural}) {
+    final leaving = currentItem;
+    if (leaving != null && leaving != next && !_counted && !natural && _heard >= 2) {
+      stats?.skipped(leaving);
+      unawaited(stats?.save());
+    }
+    _heard = 0;
+    _counted = false;
+  }
+
+  void _listen(double seconds) {
+    final item = currentItem;
+    if (item == null || player.paused || _counted) return;
+    _heard += seconds * settings.rate;
+    if (_heard < secondsToCount(player.duration)) return;
+    _counted = true;
+    stats?.played(item);
+    unawaited(stats?.save());
+    final listen = _listenFor(item);
+    if (listen != null && (player.duration <= 0 || player.duration >= 30)) unawaited(scrobbler?.scrobble(listen));
+  }
+
+  Listen? _listenFor(QueueItem item) {
+    final info = _nowInfo;
+    if (info == null || info.path != item.path || info.artist.isEmpty) return null;
+    return Listen(artist: info.artist, title: info.title, album: info.album, duration: player.duration, at: _nowStarted);
+  }
+
+  void applyConnections() {
+    final s = settings;
+    store.saveSettings(s);
+    final wantDiscord = s.discord && s.discordAppId.isNotEmpty && isDesktop;
+    if (!wantDiscord || _discord?.appId != s.discordAppId) {
+      unawaited(_discord?.close());
+      _discord = wantDiscord ? DiscordPresence(s.discordAppId) : null;
+      _discordPlaying = null;
+      _discordTrackPath = '';
+    }
+    final sc = scrobbler;
+    if (sc != null) {
+      sc.listenBrainzToken = s.listenBrainzToken;
+      sc.lastFm = s.lastFmKey.isNotEmpty && s.lastFmSecret.isNotEmpty ? LastFm(s.lastFmKey, s.lastFmSecret) : null;
+      sc.lastFmSession = s.lastFmSession;
+      if (sc.enabled) unawaited(sc.flush());
+    }
+    connections.refresh();
+  }
+
+  /// Keeps Discord status synced across play/pause, track switches, seeks, and rate changes.
+  void _syncDiscord() {
+    final discord = _discord;
+    final info = _nowInfo;
+    if (discord == null) return;
+    final playing = info != null && player.loaded && !player.paused;
+    final pos = player.time;
+    final path = info?.path ?? '';
+    final jumped = playing && _discordLastPos >= 0 && (pos - (_discordLastPos + 0.25 * settings.rate)).abs() > 2.0;
+    final unchanged = playing == _discordPlaying &&
+        (!playing || (path == _discordTrackPath && settings.rate == _discordRate && !jumped));
+    if (unchanged) {
+      if (playing) _discordLastPos = pos;
+      return;
+    }
+    _discordPlaying = playing;
+    _discordTrackPath = path;
+    _discordRate = settings.rate;
+    _discordLastPos = playing ? pos : -1;
+    unawaited(discord.set(playing
+        ? listeningActivity(title: info.title, artist: info.artist, album: info.album, position: pos, duration: player.duration)
+        : null));
+  }
+
+  Future<void> exportRecap() async {
+    final history = stats;
+    if (history == null) return;
+    final now = DateTime.now();
+    var recap = recapFor(history, monthKey(now));
+    recap ??= recapFor(history, monthKey(DateTime(now.year, now.month - 1)));
+    if (recap == null) {
+      toast('nothing played yet: a play counts after half a track');
+      return;
+    }
+    try {
+      ui.Image? cover;
+      if (recap.top.isNotEmpty) {
+        final info = await files.readTrack(recap.top.first.$1).catchError((_) => TrackInfo(path: '', title: ''));
+        if (info.cover != null) cover = await decodeImage(info.cover!.bytes);
+      }
+      final accent = Ui.accentFor(settings.theme);
+      final bytes = await drawRecap(recap, cover, theme: settings.theme, accent: accent);
+      cover?.dispose();
+      final saved = await _saveBytes(bytes, 'ascii-music ${recap.month}', 'png', await picturesDir());
+      if (saved != null) toast('saved ${baseName(saved)}');
+    } catch (_) {
+      toast('! could not make the recap');
+    }
+  }
+
+  void _prepareGapless() {
+    final wanted = settings.crossfade == 0 && settings.repeat != 'one' && sleepMode != 'track' && !player.paused;
+    final index = wanted ? pickNext() : -1;
+    final path = index >= 0 && queue[index] != currentItem ? queue[index].path : '';
+    if (player.preparedNext.isNotEmpty && player.preparedNext != path) player.cancelNext();
+    if (path.isEmpty || _preparing || player.preparedNext == path) return;
+    final left = player.duration - player.time;
+    if (left > 8 || left < 1) return;
+    _preparing = true;
+    unawaited(() async {
+      final info = await files.readTrack(path);
+      var level = await _levelFor(path, info);
+      if (level == null) {
+        final lufs = await loudness.measure(path);
+        level = lufs == null ? 1 : linear(gainForLufs(lufs));
+      }
+      await player.prepareNext(path, level: level);
+    }()
+        .catchError((_) {})
+        .whenComplete(() => _preparing = false));
+  }
+
+  void _onAdvanced(String path) {
+    final index = queue.indexWhere((item) => item.path == path);
+    if (index >= 0) unawaited(playIndex(index, preloaded: true));
+  }
+
   void _onEnded() {
-    // A crossfade already has the next track on its way.
     if (_crossfading) return;
     _ended = true;
     if (sleepMode == 'track') {
@@ -696,6 +1063,22 @@ class AppController extends ChangeNotifier {
     notifyListeners();
   }
 
+  String get connectionsSummary => [
+        if (_discord != null) 'discord',
+        if (settings.listenBrainzToken.isNotEmpty) 'listenbrainz',
+        if (settings.lastFmSession.isNotEmpty) 'last.fm',
+      ].join(', ');
+
+  void _syncMedia() {
+    final session = mediaSession;
+    if (session == null) return;
+    if (!player.loaded) {
+      session.clear();
+      return;
+    }
+    session.setState(playing: !player.paused, position: player.time, hasNext: pickNext() >= 0, rate: settings.rate);
+  }
+
   void togglePlay() {
     if (_ended && player.loaded) _ended = false;
     player.toggle();
@@ -704,12 +1087,10 @@ class AppController extends ChangeNotifier {
 
   // ---------- crossfade and sleep timer ----------
 
-  /// Starts the next track early, under the end of this one, when crossfade is on.
   void _crossfade() {
     final seconds = settings.crossfade;
     if (seconds == 0 || _crossfading || player.paused || settings.repeat == 'one' || sleepMode == 'track') return;
     final left = player.duration - player.time;
-    // Too short a track would be all fade.
     if (player.duration < seconds * 3 || left > seconds || left < 0.2) return;
     final index = pickNext();
     if (index < 0 || queue[index] == currentItem) return;
@@ -780,7 +1161,6 @@ class AppController extends ChangeNotifier {
     }
   }
 
-  /// Records the moving art, with the music, for a few seconds, then asks where to save the clip.
   Future<void> toggleRecord() async {
     if (recorder.active) {
       recorder.stop();
@@ -829,7 +1209,6 @@ class AppController extends ChangeNotifier {
     }
   }
 
-  /// A clip: WebM as recorded, or a GIF when the chosen name ends in .gif.
   Future<String?> _saveClip(String recorded, String name) async {
     try {
       final target = await dialogs.saveBytes(
@@ -858,7 +1237,7 @@ class AppController extends ChangeNotifier {
     toast('copied ${text.split('\n').length} lines of ascii');
   }
 
-  // ---------- panels: whatever is open over the player takes the keyboard ----------
+  // ---------- panels & plugins ----------
 
   void closePanels() {
     for (final panel in panels) {
@@ -867,7 +1246,6 @@ class AppController extends ChangeNotifier {
     rootFocus.requestFocus();
   }
 
-  /// Opens one panel in place of whatever else is open.
   void show(void Function() open) {
     closePanels();
     open();
@@ -875,6 +1253,57 @@ class AppController extends ChangeNotifier {
   }
 
   bool get anyPanelOpen => panels.any((panel) => panel.isOpen);
+
+  void refreshPlugins() {
+    final (nextMenu, nextSettings) = buildAppMenus(this);
+    menu = nextMenu;
+    settingsMenu = nextSettings;
+    if (PluginRegistry.activeForCapability('spotify-playlists') != null) {
+      unawaited(spotifyPanel.loadSavedSession());
+    }
+    onlinePanel.refresh();
+    playlists.refresh();
+    pluginsPanel.refresh();
+    notifyListeners();
+  }
+
+  /// Opens the in-app WebView on desktop or mobile to log into Spotify / capture live playlist data.
+  Future<SpotifySession?> runSpotifyWebView(
+    PluginPack plugin,
+    SpotifySession current, {
+    String? targetUrl,
+    String? targetUri,
+    bool silent = false,
+  }) async {
+    if (isDesktop) {
+      return runDesktopSpotifyWebView(
+        plugin: plugin,
+        current: current,
+        targetUrl: targetUrl,
+        targetUri: targetUri,
+        silent: silent,
+      );
+    }
+    final req = SpotifyMobileWebRequest(
+      url: targetUrl ?? (plugin.loginUrl.isNotEmpty ? plugin.loginUrl : 'https://accounts.spotify.com/en/login?continue=https%3A%2F%2Fopen.spotify.com%2F'),
+      session: SpotifySession(
+        accessToken: current.accessToken,
+        clientToken: current.clientToken,
+        expiresAtMs: current.expiresAtMs,
+        displayName: current.displayName,
+        hashes: {...current.hashes},
+        playlists: [...current.playlists],
+        cachedTracks: {...current.cachedTracks},
+      ),
+      targetUri: targetUri,
+    );
+    mobileWebRequest.value = req;
+    try {
+      return await req.completer.future;
+    } finally {
+      if (mobileWebRequest.value == req) mobileWebRequest.value = null;
+    }
+  }
 
   // ---------- yt-dlp and ffmpeg ----------
 
@@ -886,8 +1315,11 @@ class AppController extends ChangeNotifier {
     tour.refresh();
   }
 
-  /// Gets yt-dlp and ffmpeg for the app when this computer has none. Resolves to whether both are there.
-  Future<bool> installTools({bool update = false}) async {
+  Future<bool>? _installing;
+
+  Future<bool> installTools({bool update = false}) => _installing ??= _installTools(update: update).whenComplete(() => _installing = null);
+
+  Future<bool> _installTools({bool update = false}) async {
     try {
       await tools.installTools(_toolsProgress, update: update);
       tools_ = await tools.checkTools();
@@ -903,7 +1335,6 @@ class AppController extends ChangeNotifier {
     return toolsReady;
   }
 
-  /// Runs something that needs yt-dlp or ffmpeg; if one is missing, installs them and tries once more.
   Future<T> withTools<T>(Future<T> Function() work) async {
     try {
       return await work();
@@ -917,9 +1348,23 @@ class AppController extends ChangeNotifier {
         () => online.downloadOnline(track, folders.download, withLyrics: settings.fetchLyrics, folder: folder),
       );
 
+  Future<void> fetchMany(
+    List<OnlineTrack> tracks,
+    String folder, {
+    required void Function(int index, String? path, Object? error) onTrack,
+    bool Function()? stop,
+  }) async {
+    await runPool(tracks.length, settings.parallelFetches, stop: stop, (n) async {
+      try {
+        onTrack(n, await fetchTrack(tracks[n], folder), null);
+      } catch (error) {
+        onTrack(n, null, error);
+      }
+    });
+  }
+
   // ---------- updates ----------
 
-  /// Asks whether a newer version is out. When the listener asked, says what came of it.
   Future<void> checkForUpdates(bool asked) async {
     if (asked) toast('checking for updates…');
     update = const UpdateState(phase: UpdatePhase.checking);
@@ -952,7 +1397,6 @@ class AppController extends ChangeNotifier {
       tools_ = result;
       tour.refresh();
       settingsMenu.refresh();
-      // First launch: get the programs online search needs, so it works without any setting up.
       if (!settings.setupDone && !toolsReady && isDesktop) unawaited(installTools());
     }));
   }
@@ -967,15 +1411,14 @@ class AppController extends ChangeNotifier {
       type: mobile ? FileType.audio : FileType.custom,
       extensions: mobile ? null : files.audioExtensions,
     );
-    if (paths.isNotEmpty) await addPaths(await files.expandPaths(paths));
+    if (paths.isNotEmpty) await addPaths(await files.expandPaths(paths), playExisting: true);
   }
 
   Future<void> openFolder() async {
     final chosen = await _pickFolder('Open a folder', '');
-    if (chosen != null) await addPaths(await files.expandPaths([chosen]));
+    if (chosen != null) await addPaths(await files.expandPaths([chosen]), playExisting: true);
   }
 
-  /// Back to how the app first started. Asks twice, since it cannot be undone.
   void resetSettings() {
     _resetTimer?.cancel();
     if (_resetArmed == 0) {
@@ -987,156 +1430,57 @@ class AppController extends ChangeNotifier {
       return;
     }
     _resetArmed = 0;
-    settings.resetTo(Settings()..setupDone = true);
+    final keep = settings;
+    settings.resetTo(Settings()
+      ..setupDone = true
+      ..discordAppId = keep.discordAppId
+      ..listenBrainzToken = keep.listenBrainzToken
+      ..lastFmKey = keep.lastFmKey
+      ..lastFmSecret = keep.lastFmSecret
+      ..lastFmSession = keep.lastFmSession
+      ..lastFmUser = keep.lastFmUser);
+    applyConnections();
     setSleep('off');
     applySettings();
     toast('settings reset');
   }
 
-  void _buildMenus() {
-    menu = Menu('menu', [
-      MenuSection('music', [
-        MenuItem(label: 'open files…', key: 'o', run: (_) => unawaited(openFiles()), close: true),
-        MenuItem(label: 'open folder…', key: 'f', run: (_) => unawaited(openFolder()), close: true),
-        MenuItem(label: 'search online…', key: 'd', run: (_) => onlinePanel.toggle(true), close: true),
-        MenuItem(label: 'library…', key: 'j', run: (_) => show(library.open), close: true),
-        MenuItem(label: 'playlists…', key: 'u', value: () => playlists.count > 0 ? '${playlists.count}' : '', run: (_) => show(playlists.open), close: true),
-        MenuItem(label: 'show queue', key: 'l', run: (_) => toggleQueue(true), close: true),
-        MenuItem(label: 'clear queue', run: (_) => clearQueue()),
-      ]),
-      MenuSection('playback', [
-        MenuItem(label: 'shuffle', key: 's', value: () => onOff(settings.shuffle), run: (_) => toggleShuffle()),
-        MenuItem(label: 'repeat', key: 'r', value: () => settings.repeat, run: cycleRepeat),
-        MenuItem(label: 'equalizer…', key: 'q', value: () => settings.eqPreset, run: (_) => show(equalizer.open), close: true),
-        MenuItem(label: 'sleep timer', key: 'z', value: () => sleepLabel, run: cycleSleep),
-      ]),
-      MenuSection('view', [
-        MenuItem(label: 'visual mode', key: 'v', value: () => settings.visual, run: cycleVisual),
-        MenuItem(label: 'colour theme', key: 't', value: () => settings.theme, run: cycleTheme),
-        MenuItem(label: 'lyrics view', key: 'y', run: (_) => toggleLyrics(), close: true),
-        MenuItem(label: 'cinema view', key: 'k', run: (_) => toggleCinema(), close: true),
-        MenuItem(label: 'ambient mode', key: 'b', run: (_) => toggleAmbient(), close: true),
-        MenuItem(label: 'mini mode', key: 'i', run: (_) => toggleMini(), close: true),
-      ]),
-      MenuSection('export', [
-        MenuItem(label: 'save art as png…', key: 'e', run: (_) => unawaited(exportPng()), close: true),
-        MenuItem(label: 'copy art as text', key: 'c', run: (_) => unawaited(copyText()), close: true),
-        MenuItem(label: 'record a clip', key: '.', value: () => '${settings.clipSeconds}s', run: (_) => unawaited(toggleRecord()), close: true),
-      ]),
-      MenuSection('app', [
-        MenuItem(label: 'settings…', key: ',', run: (_) => show(settingsMenu.open), close: true),
-        MenuItem(label: 'setup guide…', run: (_) => openTour(), close: true),
-        MenuItem(label: 'keyboard shortcuts', key: '?', run: (_) => show(help.open), close: true),
-        MenuItem(label: 'about…', run: (_) => show(about.open), close: true),
-      ]),
-    ]);
-
-    settingsMenu = Menu('settings', [
-      MenuSection('appearance', [
-        MenuItem(label: 'window style', key: 'w', value: () => settings.look, run: cycleLook),
-        MenuItem(label: 'colour theme', key: 't', value: () => settings.theme, run: cycleTheme),
-        MenuItem(label: 'visual mode', key: 'v', value: () => settings.visual, run: cycleVisual),
-        MenuItem(label: 'effect strength', key: 'x', value: () => settings.intensity, run: cycleIntensity),
-        MenuItem(label: 'background glow', key: 'g', value: () => onOff(settings.glow), run: (_) => toggleGlow()),
-        MenuItem(label: 'glyph size', value: () => '${settings.fontPx}px', run: changeFont, stepper: true),
-        MenuItem(label: 'track info over the art', key: 'h', value: () => onOff(settings.showInfo), run: (_) => toggleInfo()),
-        if (isDesktop) MenuItem(label: 'always on top', key: 'a', value: () => onOff(settings.alwaysOnTop), run: (_) => togglePin()),
-      ]),
-      MenuSection('playback', [
-        MenuItem(
-          label: 'speed',
-          value: () => '${_trim(settings.rate)}x',
-          run: (dir) {
-            settings.rate = step(rates, settings.rate, dir);
-            applySettings();
-          },
-        ),
-        MenuItem(label: 'shuffle', key: 's', value: () => onOff(settings.shuffle), run: (_) => toggleShuffle()),
-        MenuItem(label: 'repeat', key: 'r', value: () => settings.repeat, run: cycleRepeat),
-        MenuItem(
-          label: 'crossfade',
-          value: () => settings.crossfade > 0 ? '${settings.crossfade}s' : 'off',
-          run: (dir) {
-            settings.crossfade = step(crossfades, settings.crossfade, dir);
-            applySettings();
-          },
-        ),
-        MenuItem(label: 'sleep timer', key: 'z', value: () => sleepLabel, run: cycleSleep),
-        MenuItem(
-          label: 'equalizer preset',
-          value: () => settings.eqPreset,
-          run: (dir) {
-            stepPreset(settings, dir);
-            applySettings();
-          },
-        ),
-        MenuItem(
-          label: 'resume last track on launch',
-          value: () => onOff(settings.resumeOnLaunch),
-          run: (_) {
-            settings.resumeOnLaunch = !settings.resumeOnLaunch;
-            applySettings();
-          },
-        ),
-      ]),
-      MenuSection('lyrics', [
-        MenuItem(
-          label: 'timing offset',
-          value: () => '${settings.lyricOffset > 0 ? '+' : ''}${settings.lyricOffset.toStringAsFixed(1)}s',
-          run: changeOffset,
-          stepper: true,
-        ),
-        MenuItem(label: 'find online (lrclib.net)', value: () => onOff(settings.onlineLyrics), run: (_) => toggleOnlineLyrics()),
-        MenuItem(
-          label: 'save lyrics with fetched tracks',
-          value: () => onOff(settings.fetchLyrics),
-          run: (_) {
-            settings.fetchLyrics = !settings.fetchLyrics;
-            applySettings();
-          },
-        ),
-        MenuItem(label: 'clear online lyrics cache', run: (_) => clearLyricsCache()),
-      ]),
-      MenuSection('folders', [
-        MenuItem(label: 'music folder…', value: () => folderName(folders.music), run: (_) => unawaited(chooseMusicFolder())),
-        MenuItem(label: 'download folder…', value: () => folderName(folders.download), run: (_) => unawaited(chooseDownloadFolder())),
-      ]),
-      if (isDesktop)
-        MenuSection('online search', [
-          MenuItem(
-            label: 'yt-dlp and ffmpeg',
-            value: () => installNote.isNotEmpty ? 'working…' : (tools_ == null ? '' : (toolsReady ? 'ready, enter updates' : 'missing, enter installs')),
-            run: (_) => unawaited(installTools(update: true)),
-          ),
-        ]),
-      MenuSection('updates', [
-        MenuItem(label: 'check on launch (github.com)', value: () => onOff(settings.autoUpdate), run: (_) => toggleAutoUpdate()),
-        MenuItem(
-          label: 'check now',
-          value: () => updater.updateText(update),
-          run: (_) => update.phase == UpdatePhase.available ? openRelease() : unawaited(checkForUpdates(true)),
-        ),
-        MenuItem(label: 'about…', run: (_) => show(about.open), close: true),
-      ]),
-      if (isDesktop)
-        MenuSection('recording', [
-          MenuItem(
-            label: 'clip length',
-            value: () => '${settings.clipSeconds}s',
-            run: (dir) {
-              settings.clipSeconds = step(clipLengths, settings.clipSeconds, dir);
-              applySettings();
-            },
-          ),
-        ]),
-      MenuSection('reset', [
-        MenuItem(label: 'setup guide…', run: (_) => openTour(), close: true),
-        MenuItem(label: 'reset all settings', value: () => _resetArmed > 0 ? 'enter again to confirm' : '', run: (_) => resetSettings()),
-      ]),
-    ]);
+  void _initPanels() {
+    help = HelpPanel(this);
+    tour = Tour(this);
+    about = About(this);
+    onlinePanel = OnlinePanel(this);
+    equalizer = Equalizer(this);
+    playlists = Playlists(this);
+    library = Library(this);
+    connections = Connections(this);
+    themes = ThemesPanel(this);
+    pluginsPanel = PluginsPanel(this);
+    spotifyPanel = SpotifyPanel(this);
+    final (builtMenu, builtSettings) = buildAppMenus(this);
+    menu = builtMenu;
+    settingsMenu = builtSettings;
+    panels = [
+      help,
+      tour,
+      about,
+      onlinePanel,
+      equalizer,
+      playlists,
+      library,
+      connections,
+      themes,
+      pluginsPanel,
+      spotifyPanel,
+      settingsMenu,
+      menu,
+    ];
+    for (final panel in panels) {
+      (panel as ChangeNotifier).addListener(notifyListeners);
+    }
   }
 
-  static String _trim(double value) => value == value.roundToDouble() ? '${value.round()}' : '$value';
+  static String trimRate(double value) => value == value.roundToDouble() ? '${value.round()}' : '$value';
 
   // ---------- queue panel ----------
 
@@ -1163,7 +1507,6 @@ class AppController extends ChangeNotifier {
     queueSearch.selection = TextSelection(baseOffset: 0, extentOffset: queueSearch.text.length);
   }
 
-  /// Keys while typing in the queue search box. Returns true if the key was used.
   bool _searchKey(Keypress key) {
     switch (key.key) {
       case 'Escape':
@@ -1192,11 +1535,10 @@ class AppController extends ChangeNotifier {
 
   // ---------- keyboard ----------
 
-  /// Handles a key press anywhere in the window. Returns whether it was used.
   bool handleKey(Keypress key) {
+    if (handleCtrlShortcut(this, key)) return true;
     if (Keypress.modified) return false;
 
-    // Media keys work whatever is open.
     switch (key.key) {
       case 'MediaPlayPause':
         togglePlay();
@@ -1209,7 +1551,6 @@ class AppController extends ChangeNotifier {
         return true;
     }
 
-    // The settings panel closes with the key that opened it.
     if (key.key == ',' && settingsMenu.isOpen) {
       settingsMenu.close();
       rootFocus.requestFocus();
@@ -1298,7 +1639,11 @@ class AppController extends ChangeNotifier {
       case 'n':
         next();
       case 'p':
-        previous();
+        if (shift) {
+          if (!mini) show(pluginsPanel.open);
+        } else {
+          previous();
+        }
       case 'l':
         if (!mini) toggleQueue();
       case 'm':
@@ -1315,7 +1660,11 @@ class AppController extends ChangeNotifier {
       case 'v':
         cycleVisual();
       case 't':
-        cycleTheme();
+        if (shift) {
+          show(themes.open);
+        } else {
+          cycleTheme();
+        }
       case 'w':
         cycleLook();
       case '+' || '=':
@@ -1347,41 +1696,74 @@ class AppController extends ChangeNotifier {
   // ---------- startup ----------
 
   Future<void> start() async {
-    _buildMenus();
-    help = HelpPanel(this);
-    tour = Tour(this);
-    about = About(this);
-    onlinePanel = OnlinePanel(this);
-    equalizer = Equalizer(this);
-    playlists = Playlists(this);
-    library = Library(this);
-    panels = [help, tour, about, onlinePanel, equalizer, playlists, library, settingsMenu, menu];
-    for (final panel in panels) {
-      (panel as ChangeNotifier).addListener(notifyListeners);
-    }
+    _started = true;
+    _initPanels();
+
+    final data = await appDataDir();
+    final creds = CredentialStore(File(p.join(data, 'credentials.json')));
+    await creds.loadInto(settings);
+    store.attachCredentials(creds);
+
+    themeStore = ThemeStore(Directory(p.join(data, 'themes')));
+    marketplace = Marketplace(File(p.join(data, 'marketplace-cache.json')));
+    await themeStore.load();
+
+    pluginStore = PluginStore(Directory(p.join(data, 'plugins')));
+    pluginMarketplace = PluginMarketplace(File(p.join(data, 'marketplace-plugins-cache.json')));
+    await pluginStore.load();
+    pluginStoreReady = true;
+    refreshPlugins();
+
+    view.setTheme(settings.theme);
+    notifyListeners();
+    final history = PlayStats(File(p.join(data, 'stats.json')));
+    await history.load();
+    stats = history;
+    scrobbler = Scrobbler(File(p.join(data, 'scrobbles.json')));
+    applyConnections();
 
     player.onEnded.listen((_) => _onEnded());
+    player.onAdvanced.listen(_onAdvanced);
     player.onPause.listen((_) => persist());
-    // On a timer, not the frame loop: frames stop while the window is covered or minimised, the music does not.
     _tick = Timer.periodic(const Duration(milliseconds: 250), (_) {
       _updateSleep();
       _crossfade();
+      _prepareGapless();
+      _listen(0.25);
+      _syncDiscord();
+      _syncMedia();
     });
+    unawaited(MediaSession.start(MediaCommands(
+      play: () {
+        if (player.paused) togglePlay();
+      },
+      pause: () {
+        if (!player.paused) togglePlay();
+      },
+      next: next,
+      previous: previous,
+      seek: (seconds) {
+        player.seek(seconds);
+        notifyListeners();
+      },
+    )).then((session) => mediaSession = session));
     _persistTimer = Timer.periodic(const Duration(seconds: 5), (_) {
       if (player.playing) persist();
     });
 
     applySettings();
 
-    // Bring back the last session, paused where it left off…
     final session = store.loadSession();
     queue.addAll(session.queue);
-    unawaited(_fillTags(session.queue)); // refresh tags and build thumbnails
     notifyListeners();
-    // …unless files were passed in ("Open with"): those play straight away.
+
+    // Pre-hydrate session queue tags from cached library index instead of spawning an isolate per track.
+    final cachedLibrary = await files.scanLibrary().catchError((_) => <LibraryTrack>[]);
+    final cachedMap = {for (final track in cachedLibrary) track.path: track};
+    unawaited(_fillTags(session.queue, cached: cachedMap));
+
     final opened = await files.expandPaths(initialPaths);
-    await addPaths(opened);
-    // Pick up whatever is new in the music folder, without starting playback.
+    await addPaths(opened, playExisting: true);
     folders = await files.readFolders();
     if (folders.music.isNotEmpty) {
       await addPaths(await files.expandPaths([folders.music]).catchError((_) => <String>[]), play: false);
@@ -1401,6 +1783,13 @@ class AppController extends ChangeNotifier {
     if (settings.autoUpdate) unawaited(checkForUpdates(false));
   }
 
+  /// Minimal initialization for controller unit tests without starting platform services/timers.
+  void initForTest() {
+    if (_started) return;
+    _started = true;
+    _initPanels();
+  }
+
   @override
   void dispose() {
     persist();
@@ -1408,7 +1797,27 @@ class AppController extends ChangeNotifier {
     _persistTimer?.cancel();
     _toastTimer?.cancel();
     _peekTimer?.cancel();
+    _resetTimer?.cancel();
+    unawaited(_discord?.close());
+    recorder.dispose();
+    downloads.dispose();
+    _disposeThumbs();
+    queueSearch.dispose();
+    queueSearchFocus.dispose();
+    rootFocus.dispose();
+    queueScroll.dispose();
+    toastNotifier.dispose();
+    mobileWebRequest.dispose();
+    if (_started) {
+      for (final panel in panels) {
+        (panel as ChangeNotifier).dispose();
+      }
+    }
     view.dispose();
     super.dispose();
   }
+}
+
+class _Signal extends ChangeNotifier {
+  void ping() => notifyListeners();
 }

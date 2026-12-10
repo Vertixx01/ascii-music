@@ -13,8 +13,6 @@ class TourAction {
   const TourAction(this.key, this.label, this.run, {this.value});
   final String key;
   final String label;
-
-  /// What the action is set to right now, shown after its label.
   final String Function()? value;
   final FutureOr<void> Function() run;
 }
@@ -22,22 +20,14 @@ class TourAction {
 class TourStep {
   const TourStep({required this.title, required this.text, this.facts, this.keys, this.note, this.actions = const []});
   final String title;
-
-  /// Paragraphs; read again after every action so they can report what changed.
   final List<String> Function() text;
-
-  /// Things found out, as name and finding.
   final List<(String, String)> Function()? facts;
-
-  /// Shortcuts, as key and what it does, set in two columns.
   final List<(String, String)>? keys;
-
-  /// A closing line under everything else.
   final String? note;
   final List<TourAction> actions;
 }
 
-/// The setup guide: a few steps in one box, one key each.
+/// The setup guide: a few steps in one box, one key or tap each.
 class Tour extends PanelModel {
   Tour(this.app) {
     steps = [
@@ -80,7 +70,10 @@ class Tour extends PanelModel {
       ),
       TourStep(
         title: 'How should it look?',
-        text: () => ['Try the choices: the window behind this box changes as you press.'],
+        text: () => [
+          'Try the choices: the window behind this box changes as you press.',
+          'More themes and plugins (including Spotify login) are under shift t and shift p once the guide is done.',
+        ],
         actions: [
           TourAction('w', 'window style', () => app.cycleLook(), value: () => app.settings.look),
           TourAction('t', 'colour theme', () => app.cycleTheme(), value: () => app.settings.theme),
@@ -131,6 +124,22 @@ class Tour extends PanelModel {
     app.applySettings();
   }
 
+  void nextStep() {
+    if (step + 1 < steps.length) {
+      step++;
+      notifyListeners();
+    } else {
+      close();
+    }
+  }
+
+  void prevStep() {
+    if (step > 0) {
+      step--;
+      notifyListeners();
+    }
+  }
+
   void run(TourAction action) {
     unawaited(Future.sync(action.run).catchError((_) {}).whenComplete(refresh));
   }
@@ -142,19 +151,12 @@ class Tour extends PanelModel {
     if (hit != null) {
       run(hit);
     } else if (key.key == 'Enter' || key.key == 'ArrowRight') {
-      if (step + 1 < steps.length) {
-        step++;
-        notifyListeners();
-      } else {
-        close();
-      }
+      nextStep();
     } else if (key.key == 'ArrowLeft' || key.key == 'Backspace') {
-      step = step > 0 ? step - 1 : 0;
-      notifyListeners();
+      prevStep();
     } else if (key.key == 'Escape') {
       close();
     }
-    // The guide holds the keyboard until it is done.
     return true;
   }
 }
@@ -166,10 +168,12 @@ class TourBox extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final palette = Palette.of(context);
+    final c = palette.colors;
     final step = tour.steps[tour.step];
+    final isLast = tour.step + 1 >= tour.steps.length;
     const gap = SizedBox(height: 9);
     final parts = <Widget>[
-      Txt(step.title, color: Ui.bright, ellipsis: false),
+      Txt(step.title, color: c.bright, ellipsis: false),
       gap,
       for (final paragraph in step.text()) ...[Txt(paragraph, ellipsis: false), gap],
     ];
@@ -177,9 +181,9 @@ class TourBox extends StatelessWidget {
     for (final (name, finding) in facts) {
       parts.add(Row(children: [
         SizedBox(width: 6.5 * Ui.ch),
-        ConstrainedBox(constraints: BoxConstraints(minWidth: 5 * Ui.ch), child: Txt(name, color: Ui.bright, ellipsis: false)),
+        ConstrainedBox(constraints: BoxConstraints(minWidth: 5 * Ui.ch), child: Txt(name, color: c.bright, ellipsis: false)),
         SizedBox(width: 1.5 * Ui.ch),
-        Txt(finding, color: finding == 'found' ? palette.accent : Ui.dim),
+        Txt(finding, color: finding == 'found' ? palette.accent : c.dim),
       ]));
     }
     if (facts.isNotEmpty && step.actions.isNotEmpty) parts.add(gap);
@@ -209,7 +213,7 @@ class TourBox extends StatelessWidget {
         ]),
       )));
     }
-    if (step.note != null) parts.addAll([gap, Txt(step.note!, color: Ui.dim, ellipsis: false)]);
+    if (step.note != null) parts.addAll([gap, Txt(step.note!, color: c.dim, ellipsis: false)]);
 
     return BoxFrame(title: 'setup ${tour.step + 1}/${tour.steps.length}', widthCh: 64, children: [
       Flexible(
@@ -221,12 +225,15 @@ class TourBox extends StatelessWidget {
           ),
         ),
       ),
-      const Hints([('enter', 'next'), ('←', 'back'), ('esc', 'skip')]),
+      ActionBar([
+        ActionButton(isLast ? 'finish' : 'next', keyName: 'enter', primary: true, onTap: tour.nextStep),
+        ActionButton('back', keyName: '←', enabled: tour.step > 0, onTap: tour.prevStep),
+        ActionButton('skip', keyName: 'esc', onTap: tour.close),
+      ]),
     ]);
   }
 }
 
-/// An action row: it reaches one character further out on each side than the text around it.
 class _Wide extends StatelessWidget {
   const _Wide(this.child);
   final Widget child;

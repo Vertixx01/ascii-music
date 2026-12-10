@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:desktop_webview_window/desktop_webview_window.dart';
 import 'package:flutter/widgets.dart';
 
 import 'app/controller.dart';
@@ -12,6 +13,7 @@ import 'ui/theme.dart';
 /// [args] are files passed in by "Open with" or on the command line; they play straight away.
 Future<void> main(List<String> args) async {
   WidgetsFlutterBinding.ensureInitialized();
+  if (runWebViewTitleBarWidget(args)) return;
   await WindowOps.setUp();
   Ui.measure();
   final store = await Store.open();

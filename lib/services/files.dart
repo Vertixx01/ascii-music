@@ -9,6 +9,7 @@ import 'package:http/http.dart' as http;
 import 'package:path/path.dart' as p;
 
 import '../core/models.dart';
+import 'loudness.dart' show parseGain;
 import 'online.dart' show playlistDir;
 import 'paths.dart';
 
@@ -110,6 +111,18 @@ class _Tags {
   String? lyrics;
   String? coverMime;
   Uint8List? cover;
+
+  /// ReplayGain from the tags, in dB.
+  double? trackGain;
+  double? albumGain;
+
+  void replayGain(Map<String, String> fields) {
+    for (final MapEntry(:key, :value) in fields.entries) {
+      final name = key.toUpperCase();
+      if (name == 'REPLAYGAIN_TRACK_GAIN') trackGain = parseGain(value);
+      if (name == 'REPLAYGAIN_ALBUM_GAIN') albumGain = parseGain(value);
+    }
+  }
 }
 
 /// Reads the tags of one file. Runs on a background isolate.
@@ -127,7 +140,10 @@ _Tags _readTags(String file, bool withCover) {
       tags.no = all.trackNumber ?? 0;
       tags.lyrics = all.lyric;
       _pickCover(tags, all.pictures);
+      tags.replayGain(all.customMetadata);
     } else {
+      if (all is VorbisMetadata) tags.replayGain(all.unknowns);
+      if (all is ApeMetadata) tags.replayGain(all.unknowns);
       final meta = readMetadata(File(file), getImage: withCover);
       tags.title = meta.title;
       tags.artist = meta.artist ?? (meta.performers.isNotEmpty ? meta.performers.first : '');
@@ -180,6 +196,8 @@ Future<TrackInfo> readTrack(String file) async {
   info.duration = tags.duration;
   if (tags.cover != null) info.cover = Cover(tags.coverMime ?? 'image/jpeg', tags.cover!);
   info.lrc = _embeddedLrc(tags.lyrics);
+  info.trackGain = tags.trackGain;
+  info.albumGain = tags.albumGain;
   info.cover ??= await _folderCover(file);
 
   // Lyrics sit next to the track, or in a "lyrics" folder beside it (where fetched tracks keep theirs).
@@ -349,9 +367,10 @@ Future<List<LibraryTrack>> scanLibrary() async {
 
 final _reserved = RegExp(r'^(con|prn|aux|nul|com[0-9]|lpt[0-9])$', caseSensitive: false);
 
-String fileSafe(String text, String fallback) {
-  final safe = text.replaceAll(RegExp(r'[<>:"/\\|?*\x00-\x1f]'), '_').replaceAll(RegExp(r'^[. ]+|[. ]+$'), '');
-  final cut = safe.length > 80 ? safe.substring(0, 80) : safe;
+String fileSafe(String text, String fallback, {int maxLength = 80, String replacement = '_'}) {
+  final collapsed = text.replaceAll(RegExp(r'[<>:"/\\|?*\x00-\x1f]'), replacement).replaceAll(RegExp(r'\s+'), ' ');
+  final safe = collapsed.replaceAll(RegExp(r'^[. ]+|[. ]+$'), '');
+  final cut = safe.length > maxLength ? safe.substring(0, maxLength).trimRight() : safe;
   if (cut.isEmpty) return fallback;
   // Windows keeps these names for devices; a file cannot have them, whatever the extension.
   return _reserved.hasMatch(cut) ? '${cut}_' : cut;

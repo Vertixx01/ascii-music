@@ -17,6 +17,7 @@ import 'package:http/http.dart' as http;
 import 'package:path/path.dart' as p;
 
 import '../core/models.dart';
+import 'files.dart' show fileSafe;
 import 'paths.dart';
 import 'tools.dart';
 
@@ -207,28 +208,32 @@ Future<dynamic> _spotifyPage(String kind, String id) async {
   return items is Map && items.isNotEmpty ? items.values.first : null;
 }
 
-String _largest(dynamic sources) {
+String largestImage(dynamic sources) {
   if (sources is! List || sources.isEmpty) return '';
   final sorted = [...sources]..sort((a, b) => ((dig(b, ['width']) as num?) ?? 0).compareTo((dig(a, ['width']) as num?) ?? 0));
   return _str(dig(sorted.first, ['url']));
 }
 
 /// A track as it appears on a track page, in an album's list, or in a playlist's.
-OnlineTrack? _spotifyTrack(dynamic track, [String albumName = '', String albumCover = '']) {
-  final id = _spotifyTrackUri.firstMatch(_str(dig(track, ['uri'])))?[1];
+OnlineTrack? parseSpotifyTrack(dynamic track, [String albumName = '', String albumCover = '']) {
+  final rawUri = _str(dig(track, ['uri']) ?? dig(track, ['_uri']));
+  final rawId = _str(dig(track, ['id']));
+  final id = _spotifyTrackUri.firstMatch(rawUri)?[1] ?? (RegExp(r'^[A-Za-z0-9]{10,40}$').hasMatch(rawId) ? rawId : null);
   final name = dig(track, ['name']);
   if (id == null || name == null || _str(name).isEmpty) return null;
+  final rawArtists = dig(track, ['artists']);
   final people = [
     ..._list(dig(track, ['firstArtist', 'items'])),
     ..._list(dig(track, ['otherArtists', 'items'])),
     ..._list(dig(track, ['artists', 'items'])),
+    if (rawArtists is List) ...rawArtists,
   ];
   final artists = <String>{
     for (final person in people) _str(dig(person, ['profile', 'name']) ?? dig(person, ['name'])),
   }..remove('');
   final milliseconds = (dig(track, ['duration', 'totalMilliseconds']) ?? dig(track, ['trackDuration', 'totalMilliseconds']));
   final albumOfTrack = dig(track, ['albumOfTrack', 'name']);
-  final cover = _largest(dig(track, ['albumOfTrack', 'coverArt', 'sources']));
+  final cover = largestImage(dig(track, ['albumOfTrack', 'coverArt', 'sources']));
   return OnlineTrack(
     url: 'https://open.spotify.com/track/$id',
     title: _str(name),
@@ -275,16 +280,16 @@ Future<OnlineList> _spotifyList(Uri link) async {
   if (page == null) return const OnlineList('', []);
   final pageName = _str(dig(page, ['name']));
   final name = pageName.length > 60 ? pageName.substring(0, 60) : pageName;
-  if (kind == 'track') return OnlineList(name, [_spotifyTrack(page)].whereType<OnlineTrack>().toList());
+  if (kind == 'track') return OnlineList(name, [parseSpotifyTrack(page)].whereType<OnlineTrack>().toList());
   final rows = kind == 'album'
       ? _list(dig(page, ['tracksV2', 'items'])).map((row) => dig(row, ['track']))
       : _list(dig(page, ['content', 'items'])).map((row) => dig(row, ['itemV2', 'data']));
-  final cover = kind == 'album' ? _largest(dig(page, ['coverArt', 'sources'])) : '';
-  final tracks = rows.map((row) => _spotifyTrack(row, kind == 'album' ? pageName : '', cover)).whereType<OnlineTrack>().toList();
+  final cover = kind == 'album' ? largestImage(dig(page, ['coverArt', 'sources'])) : '';
+  final tracks = rows.map((row) => parseSpotifyTrack(row, kind == 'album' ? pageName : '', cover)).whereType<OnlineTrack>().toList();
   final total = dig(page, ['content', 'totalCount']);
   if (kind == 'playlist' && total is num && total > tracks.length) {
     final known = tracks.map((track) => track.url).toSet();
-    final more = await _spotifyEmbedTracks(id).catchError((_) => <OnlineTrack>[]);
+    final more = await _spotifyEmbedTracks(id);
     for (final track in more) {
       if (!known.contains(track.url)) tracks.add(track);
     }
@@ -445,21 +450,21 @@ Future<List<OnlineTrack>> searchOnline(String query) => _guard(() async {
 
 final _coverHosts = RegExp(r'(^|\.)(scdn\.co|spotifycdn\.com|googleusercontent\.com|ytimg\.com)$');
 
-String _fileSafe(String text) => text
-    .replaceAll(RegExp(r'[\\/:*?"<>|\x00-\x1f]'), '')
-    .replaceAll(RegExp(r'\s+'), ' ')
-    .replaceAll(RegExp(r'^[. ]+|[. ]+$'), '');
-
-String _cut(String text, int length) {
-  final cut = text.length > length ? text.substring(0, length).trimRight() : text;
-  // Windows keeps these names for devices; a file cannot have them, whatever the extension.
-  return RegExp(r'^(con|prn|aux|nul|com[0-9]|lpt[0-9])$', caseSensitive: false).hasMatch(cut) ? '${cut}_' : cut;
-}
-
 /// The folder a playlist's tracks go in, inside the download folder.
-String playlistDir(String dir, String name) {
-  final safe = _cut(_fileSafe(name), 80);
-  return p.join(dir, safe.isEmpty ? 'playlist' : safe);
+String playlistDir(String dir, String name) => p.join(dir, fileSafe(name, 'playlist', replacement: ''));
+
+/// Serializes concurrent downloads aiming at the same local file path (e.g., duplicate tracks).
+final _targetLocks = <String, Future<String>>{};
+
+Future<String> _withTargetLock(String target, Future<String> Function() work) {
+  final active = _targetLocks[target];
+  if (active != null) return active;
+  // A block body: `remove` returns this same future, and `whenComplete` would wait on it, forever.
+  final run = work().whenComplete(() {
+    _targetLocks.remove(target);
+  });
+  _targetLocks[target] = run;
+  return run;
 }
 
 Future<String?> _saveCover(String url, String folder) async {
@@ -481,26 +486,30 @@ Future<String?> _saveCover(String url, String folder) async {
 /// Fetches the track into the download folder (or a playlist's folder inside it) as a tagged MP3
 /// with cover, plus `lyrics/<name>.lrc` when lyrics exist and are wanted. Resolves to the file.
 Future<String> downloadOnline(OnlineTrack track, String root, {bool withLyrics = true, String folder = ''}) => _guard(() async {
-      Directory? temp;
-      try {
-        final dir = folder.isNotEmpty ? playlistDir(root, folder) : root;
-        await Directory(dir).create(recursive: true);
-        final named = _cut(_fileSafe('${track.artist.isNotEmpty ? '${track.artist.split(', ').first} - ' : ''}${track.title}'), 150);
-        final name = named.isNotEmpty ? named : (track.videoId.isNotEmpty ? track.videoId : 'track');
-        final target = p.join(dir, '$name.mp3');
-        // Already fetched on an earlier run: play that.
-        if (await exists(target)) return target;
-        // Fetched before outside this playlist: copy it in, with its lyrics, instead of fetching again.
-        final earlier = p.join(root, '$name.mp3');
-        if (dir != root && await exists(earlier)) {
-          await File(earlier).copy(target);
-          final words = p.join(root, 'lyrics', '$name.lrc');
-          if (await exists(words)) {
-            await Directory(p.join(dir, 'lyrics')).create(recursive: true);
-            await File(words).copy(p.join(dir, 'lyrics', '$name.lrc'));
+      final dir = folder.isNotEmpty ? playlistDir(root, folder) : root;
+      await Directory(dir).create(recursive: true);
+      final rawName = '${track.artist.isNotEmpty ? '${track.artist.split(', ').first} - ' : ''}${track.title}';
+      final safe = fileSafe(rawName, '', maxLength: 150, replacement: '');
+      final name = safe.isNotEmpty ? safe : (track.videoId.isNotEmpty ? track.videoId : 'track');
+      final target = p.join(dir, '$name.mp3');
+      return _withTargetLock(target, () async {
+        Directory? temp;
+        try {
+          // Already fetched on an earlier run: play that.
+          if (await exists(target)) return target;
+          // Fetched before outside this playlist: copy it in, with its lyrics, instead of fetching again.
+          final earlier = p.join(root, '$name.mp3');
+          if (dir != root && await exists(earlier)) {
+            await File(earlier).copy(target);
+            for (final ext in ['.lrc', '.ttml']) {
+              final words = p.join(root, 'lyrics', '$name$ext');
+              if (await exists(words)) {
+                await Directory(p.join(dir, 'lyrics')).create(recursive: true);
+                await File(words).copy(p.join(dir, 'lyrics', '$name$ext'));
+              }
+            }
+            return target;
           }
-          return target;
-        }
 
         var videoId = track.videoId;
         var cover = track.cover;
@@ -545,8 +554,9 @@ Future<String> downloadOnline(OnlineTrack track, String root, {bool withLyrics =
           await Directory(lyricsDir).create(recursive: true);
           await File(p.join(lyricsDir, '$name.lrc')).writeAsString(lyrics);
         }
-        return target;
-      } finally {
-        await temp?.delete(recursive: true).catchError((_) => temp!);
-      }
+          return target;
+        } finally {
+          await temp?.delete(recursive: true).catchError((_) => temp!);
+        }
+      });
     });

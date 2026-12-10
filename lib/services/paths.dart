@@ -28,9 +28,9 @@ Future<String> _userDir(String xdg, String name) async {
   if (Platform.isLinux) return _xdgDir(xdg) ?? p.join(_home, name);
   if (Platform.isWindows || Platform.isMacOS) return p.join(_home, name);
   if (Platform.isAndroid) {
-    // Shared storage, so other apps (and the person) can find the files.
-    const shared = '/storage/emulated/0';
-    if (Directory(shared).existsSync()) return p.join(shared, name);
+    // Prefer app-scoped external storage so writes succeed under Android 11+ scoped storage.
+    final ext = await getExternalStorageDirectory();
+    if (ext != null) return p.join(ext.path, name);
   }
   return (await getApplicationDocumentsDirectory()).path;
 }
