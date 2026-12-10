@@ -50,7 +50,10 @@ jobs:
         run: |
           name="ascii-music-${GITHUB_REF_NAME}"
           case "${{ matrix.target }}" in
-            windows) (cd build/windows/x64/runner/Release && 7z a "$GITHUB_WORKSPACE/$name-windows.zip" .) ;;
+            windows)
+              (cd build/windows/x64/runner/Release && 7z a "$GITHUB_WORKSPACE/$name-windows.zip" .)
+              "/c/Program Files (x86)/Inno Setup 6/ISCC.exe" //Q "//DAppVersion=${GITHUB_REF_NAME#v}" installer/windows.iss
+              cp dist/ascii-music-Setup-*.exe . ;;
             macos)   ditto -c -k --keepParent build/macos/Build/Products/Release/ascii_music.app "$name-macos.zip" ;;
             linux)   tar -czf "$name-linux.tar.gz" -C build/linux/x64/release bundle ;;
             apk)     cp build/app/outputs/flutter-apk/app-release.apk "$name-android.apk" ;;
@@ -58,6 +61,7 @@ jobs:
       - uses: softprops/action-gh-release@v2
         with:
           files: |
+            ascii-music-Setup-*.exe
             ascii-music-*.zip
             ascii-music-*.tar.gz
             ascii-music-*.apk

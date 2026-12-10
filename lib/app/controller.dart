@@ -35,6 +35,7 @@ import '../services/spotify_plugin.dart';
 import '../services/tools.dart' as tools;
 import '../services/updater.dart' as updater;
 import '../ui/keys.dart';
+import '../ui/theme.dart' show Ui;
 import '../ui/panels/about.dart';
 import '../ui/panels/connections.dart';
 import '../ui/panels/equalizer.dart';
@@ -47,7 +48,6 @@ import '../ui/panels/plugins.dart';
 import '../ui/panels/spotify.dart';
 import '../ui/panels/themes.dart';
 import '../ui/panels/tour.dart';
-import '../ui/theme.dart' show Ui;
 import '../ui/widgets.dart' show clockTime;
 import 'downloads.dart';
 import 'shortcuts.dart';
@@ -221,7 +221,8 @@ class AppController extends ChangeNotifier {
 
   String folderName(String folder) => folder.isNotEmpty ? (baseName(folder).isNotEmpty ? baseName(folder) : folder) : 'not set';
 
-  bool get toolsReady => tools_?.ytDlp == true && tools_?.ffmpeg == true;
+  // A phone runs yt-dlp inside the app and needs no ffmpeg.
+  bool get toolsReady => tools_?.ytDlp == true && (Platform.isAndroid || tools_?.ffmpeg == true);
 
   String found(bool ok) => ok ? 'found' : (installNote.isNotEmpty ? 'installing…' : 'not found');
 
@@ -240,12 +241,14 @@ class AppController extends ChangeNotifier {
     // A recording needs the solid background: the glass look's backdrop is not part of the art.
     view.setTransparent(settings.look == 'hazy' && !recorder.active);
     // The window answers with its real state, so the marker can't drift from it.
-    unawaited(window.setAlwaysOnTop(settings.alwaysOnTop).then((onTop) {
-      if (pinned != onTop) {
-        pinned = onTop;
-        notifyListeners();
-      }
-    }));
+    unawaited(
+      window.setAlwaysOnTop(settings.alwaysOnTop).then((onTop) {
+        if (pinned != onTop) {
+          pinned = onTop;
+          notifyListeners();
+        }
+      }),
+    );
     store.saveSettings(settings);
     menu.refresh();
     settingsMenu.refresh();
@@ -325,7 +328,7 @@ class AppController extends ChangeNotifier {
       closePanels();
     }
     unawaited(window.setMini(mini).then((_) => applySettings()));
-    if (mini) toast('mini mode, press i to exit');
+    if (mini) toast('mini mode, ${_exitHint('i')}');
     notifyListeners();
   }
 
@@ -354,13 +357,16 @@ class AppController extends ChangeNotifier {
       if (mini) toggleMini();
       toggleQueue(false);
       closePanels();
-      toast('ambient mode, press b to exit');
+      toast('ambient mode, ${_exitHint('b', 'amb')}');
     }
     applyGlow();
     notifyListeners();
   }
 
   /// In ambient mode and cinema view the bar stays out of the way until the pointer moves.
+  /// How to leave a mode: its key, or on touch screens its button (or the back gesture).
+  String _exitHint(String key, [String button = '']) => Ui.touch ? (button.isEmpty ? 'go back to exit' : 'tap $button again to exit') : 'press $key to exit';
+
   void pointerMoved() {
     if (!ambient && !cinema) return;
     _peekTimer?.cancel();
@@ -387,15 +393,15 @@ class AppController extends ChangeNotifier {
   String get lyricsMissing => currentItem == null
       ? 'Nothing is playing.'
       : settings.onlineLyrics
-          ? 'No lyrics found for this track.'
-          : 'No lyrics for this track. Put a .lrc or .ttml file with the same name next to it, or turn on "find online" in the menu.';
+      ? 'No lyrics found for this track.'
+      : 'No lyrics for this track. Put a .lrc or .ttml file with the same name next to it, or turn on "find online" in the menu.';
 
   String get lyricsKindLabel => switch (lyrics.kind) {
-        LyricKind.word => 'word-synced',
-        LyricKind.line => 'line-synced',
-        LyricKind.static => 'not synced',
-        LyricKind.none => '',
-      };
+    LyricKind.word => 'word-synced',
+    LyricKind.line => 'line-synced',
+    LyricKind.static => 'not synced',
+    LyricKind.none => '',
+  };
 
   /// Cinema view: the cover as a framed square on the left, large lyrics on the right, over the cover's colours.
   void toggleCinema() {
@@ -408,7 +414,7 @@ class AppController extends ChangeNotifier {
     }
     toggleLyrics(cinema);
     applyGlow();
-    if (cinema) toast('cinema view, press k to exit');
+    if (cinema) toast('cinema view, ${_exitHint('k', 'cin')}');
     notifyListeners();
   }
 
@@ -437,8 +443,7 @@ class AppController extends ChangeNotifier {
 
   // ---------- queue & thumbnails ----------
 
-  bool matches(QueueItem item) =>
-      filter.isEmpty || '${item.title} ${item.artist} ${baseName(item.path)}'.toLowerCase().contains(filter);
+  bool matches(QueueItem item) => filter.isEmpty || '${item.title} ${item.artist} ${baseName(item.path)}'.toLowerCase().contains(filter);
 
   GlobalKey queueKey(QueueItem item) => queueKeys.putIfAbsent(item, GlobalKey.new);
 
@@ -495,9 +500,15 @@ class AppController extends ChangeNotifier {
   }
 
   void _storeThumb(String path, ui.Image image) {
-    // Refresh insertion order for LRU eviction.
-    thumbs.remove(path)?.dispose();
-    thumbs[path] = image;
+    // Refresh insertion order for LRU eviction. Two loads of the same file can race here: keep the
+    // first thumbnail, which rows on screen may already be drawing, and drop the new one.
+    final had = thumbs.remove(path);
+    if (had != null) {
+      image.dispose();
+      thumbs[path] = had;
+    } else {
+      thumbs[path] = image;
+    }
     while (thumbs.length > _maxThumbs) {
       final oldestKey = thumbs.keys.first;
       // Keep the active track's thumbnail so hazy/cinema backdrop stays sharp.
@@ -535,7 +546,8 @@ class AppController extends ChangeNotifier {
     _history.removeWhere((h) => h == item);
     if (_shuffleNext == item) _shuffleNext = null;
     queueKeys.remove(item);
-    thumbs.remove(item.path)?.dispose();
+    // Another entry for the same file still shows this thumbnail.
+    if (!queue.any((other) => other.path == item.path)) thumbs.remove(item.path)?.dispose();
     selected = math.min(index, queue.length - 1);
     if (!wasCurrent) {
       current = currentItem != null ? queue.indexOf(currentItem!) : -1;
@@ -648,7 +660,8 @@ class AppController extends ChangeNotifier {
 
   // ---------- folders: where music is played from, where fetched tracks are saved ----------
 
-  Future<bool> _storageAccess() async {
+  /// Asks for leave to read the phone's music, where the system wants that asked. True when allowed.
+  Future<bool> storageAccess() async {
     if (!Platform.isAndroid) return true;
     final audio = await Permission.audio.request();
     if (audio.isGranted) return true;
@@ -657,7 +670,7 @@ class AppController extends ChangeNotifier {
   }
 
   Future<String?> _pickFolder(String title, String initial) async {
-    await _storageAccess();
+    await storageAccess();
     return dialogs.pickFolder(title, initial);
   }
 
@@ -761,7 +774,11 @@ class AppController extends ChangeNotifier {
 
   // ---------- playback ----------
 
+  /// What is playing, as the phone's media controls show it: tags and cover of the current track.
+  TrackInfo? nowPlaying;
+
   Future<void> _showArt(TrackInfo info) async {
+    nowPlaying = info;
     ui.Image? next;
     if (info.cover != null) next = await decodeImage(info.cover!.bytes);
     if (next != null) {
@@ -782,9 +799,14 @@ class AppController extends ChangeNotifier {
   }
 
   void _lookUpLyrics(QueueItem item, int token) {
-    unawaited(files.fetchLyrics(path: item.path, title: item.title, artist: item.artist, duration: item.duration).then((lrc) {
-      if (token == _loadToken && lrc != null) _setLyrics(parseLyrics(lrc));
-    }).catchError((_) {}));
+    unawaited(
+      files
+          .fetchLyrics(path: item.path, title: item.title, artist: item.artist, duration: item.duration)
+          .then((lrc) {
+            if (token == _loadToken && lrc != null) _setLyrics(parseLyrics(lrc));
+          })
+          .catchError((_) {}),
+    );
   }
 
   Future<double?> _levelFor(String path, TrackInfo info) async {
@@ -1080,7 +1102,13 @@ class AppController extends ChangeNotifier {
   }
 
   void togglePlay() {
-    if (_ended && player.loaded) _ended = false;
+    // Play with nothing loaded starts the queue; play at the very end starts the track again.
+    if (!player.loaded) {
+      if (queue.isNotEmpty) unawaited(playIndex(current >= 0 && current < queue.length ? current : 0));
+      return;
+    }
+    if (player.paused && player.duration > 0 && player.time >= player.duration - 0.3) player.seek(0);
+    if (_ended) _ended = false;
     player.toggle();
     notifyListeners();
   }
@@ -1137,13 +1165,8 @@ class AppController extends ChangeNotifier {
 
   RenderRepaintBoundary? get _artBoundary => artKey.currentContext?.findRenderObject() as RenderRepaintBoundary?;
 
-  Future<String?> _saveBytes(Uint8List bytes, String name, String extension, String folder) => dialogs.saveBytes(
-        title: 'Save as',
-        fileName: '${files.fileSafe(name, 'ascii-art')}.$extension',
-        bytes: bytes,
-        extensions: [extension],
-        initialDirectory: folder,
-      );
+  Future<String?> _saveBytes(Uint8List bytes, String name, String extension, String folder) =>
+      dialogs.saveBytes(title: 'Save as', fileName: '${files.fileSafe(name, 'ascii-art')}.$extension', bytes: bytes, extensions: [extension], initialDirectory: folder);
 
   Future<void> exportPng() async {
     final item = currentItem;
@@ -1247,9 +1270,26 @@ class AppController extends ChangeNotifier {
   }
 
   void show(void Function() open) {
+    // Remember the menu a box was opened from, so the back gesture can return to it.
+    final from = [menu, settingsMenu].where((m) => m.isOpen).firstOrNull;
+    _backTo = from?.open;
     closePanels();
     open();
     notifyListeners();
+  }
+
+  void Function()? _backTo;
+
+  /// The phone's back gesture over an open box: escape it, and return to the menu it came from.
+  void backFromPanel() {
+    final returnTo = _backTo;
+    // In the setup guide back is a step back; only on its first page does it leave.
+    handleKey(Keypress(tour.isOpen && tour.step > 0 ? 'Backspace' : 'Escape'));
+    if (!anyPanelOpen && returnTo != null) {
+      _backTo = null;
+      returnTo();
+      notifyListeners();
+    }
   }
 
   bool get anyPanelOpen => panels.any((panel) => panel.isOpen);
@@ -1344,9 +1384,44 @@ class AppController extends ChangeNotifier {
     }
   }
 
-  Future<String> fetchTrack(OnlineTrack track, [String folder = '']) => withTools(
-        () => online.downloadOnline(track, folders.download, withLyrics: settings.fetchLyrics, folder: folder),
-      );
+  Future<String> fetchTrack(OnlineTrack track, {String folder = '', void Function(String)? progress}) =>
+      withTools(() => online.downloadOnline(track, folders.download, withLyrics: settings.fetchLyrics, folder: folder, progress: progress));
+
+  /// Whether online search can fetch yet: yt-dlp (and on a computer, ffmpeg) is in place.
+  bool get onlineReady => toolsReady;
+
+  /// Sets up online mode from the online box's button: downloads yt-dlp and ffmpeg on a computer;
+  /// on a phone asks for storage, makes the download folder, unpacks the online engine and
+  /// downloads the latest yt-dlp into it. [report] tells how it goes.
+  Future<bool> setUpOnline(void Function(String) report) async {
+    if (!Platform.isAndroid) {
+      report('Downloading yt-dlp and ffmpeg. This takes a minute…');
+      final ok = await installTools();
+      report(ok ? 'Online mode is ready. Search for a song.' : '! $installNote');
+      return ok;
+    }
+    try {
+      report('Asking for leave to save music…');
+      if (!await storageAccess()) {
+        report('! Online mode needs leave to save music. Allow it in the phone settings, then try again.');
+        return false;
+      }
+      unawaited(Permission.notification.request().then((_) {}, onError: (_) {}));
+      await Directory(folders.download).create(recursive: true);
+      await tools.installTools(report, update: false);
+      tools_ = await tools.checkTools();
+      settingsMenu.refresh();
+      if (!toolsReady) {
+        report('! Setup did not finish. Try again.');
+        return false;
+      }
+      report('Online mode is ready. Search for a song.');
+      return true;
+    } catch (error) {
+      report('! ${errorText(error)}');
+      return false;
+    }
+  }
 
   Future<void> fetchMany(
     List<OnlineTrack> tracks,
@@ -1356,7 +1431,7 @@ class AppController extends ChangeNotifier {
   }) async {
     await runPool(tracks.length, settings.parallelFetches, stop: stop, (n) async {
       try {
-        onTrack(n, await fetchTrack(tracks[n], folder), null);
+        onTrack(n, await fetchTrack(tracks[n], folder: folder), null);
       } catch (error) {
         onTrack(n, null, error);
       }
@@ -1404,7 +1479,7 @@ class AppController extends ChangeNotifier {
   // ---------- menus ----------
 
   Future<void> openFiles() async {
-    await _storageAccess();
+    await storageAccess();
     final mobile = Platform.isIOS || Platform.isAndroid;
     final paths = await dialogs.pickFilePaths(
       title: 'Open music',
@@ -1746,6 +1821,7 @@ class AppController extends ChangeNotifier {
         player.seek(seconds);
         notifyListeners();
       },
+      playing: () => player.playing,
     )).then((session) => mediaSession = session));
     _persistTimer = Timer.periodic(const Duration(seconds: 5), (_) {
       if (player.playing) persist();
@@ -1775,10 +1851,12 @@ class AppController extends ChangeNotifier {
     if (!settings.setupDone) {
       openTour();
     } else {
-      unawaited(tools.checkTools().then((result) {
-        tools_ = result;
-        settingsMenu.refresh();
-      }));
+      unawaited(
+        tools.checkTools().then((result) {
+          tools_ = result;
+          settingsMenu.refresh();
+        }),
+      );
     }
     if (settings.autoUpdate) unawaited(checkForUpdates(false));
   }

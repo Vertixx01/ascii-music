@@ -28,7 +28,13 @@ class Ui {
   static const pad = 12.0;
   static const titleH = 30.0;
   static const barRow = 24.0;
-  static const barH = barRow * 2 + 9;
+
+  /// A phone or tablet: the screen is driven by fingers, so buttons get room and hints become buttons.
+  static bool touch = false;
+
+  /// The button row of the bar: taller on touch screens, so a thumb can hit it.
+  static double get buttonRow => touch ? 36 : barRow;
+  static double get barH => barRow + buttonRow + 9;
   static const miniBarH = barRow + 9;
 
   /// Width of one character of the UI font.

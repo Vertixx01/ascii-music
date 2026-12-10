@@ -8,6 +8,7 @@ import 'dart:io';
 
 import 'package:crypto/crypto.dart';
 import 'package:http/http.dart' as http;
+import 'package:flutter/services.dart';
 import 'package:path/path.dart' as p;
 
 import '../core/models.dart';
@@ -64,6 +65,8 @@ Future<String> ownCopy(ToolName name) async => p.join(await _toolsDir(), _exe(na
 final _found = <ToolName, String>{};
 
 Future<String?> toolPath(ToolName name) async {
+  // Android: yt-dlp runs inside the app once online mode is set up; there is no ffmpeg.
+  if (Platform.isAndroid) return name == ToolName.ytDlp && await _phoneOn() ? 'built in' : null;
   if (!isDesktop) return null;
   final known = _found[name];
   if (known != null) return known;
@@ -94,6 +97,10 @@ Future<String?> _lookUp(ToolName name) async {
 
 /// Runs yt-dlp or ffmpeg from wherever it is found.
 Future<String> tool(ToolName name, List<String> args, Duration timeout, {void Function(IOSink stdin)? feed, bool errors = false}) async {
+  if (Platform.isAndroid && name == ToolName.ytDlp) {
+    if (!await _phoneOn()) throw const FriendlyError('Online mode is not set up yet.', code: 'MISSING');
+    return _phoneRun(args, timeout);
+  }
   if (!isDesktop) throw const FriendlyError(_unsupported, code: 'UNSUPPORTED');
   final program = await toolPath(name);
   if (program == null) throw FriendlyError('${name.command} was not found.', code: 'MISSING');
@@ -214,6 +221,7 @@ Future<void>? _installing;
 Future<void> installTools(void Function(String) report, {bool update = false}) {
   return _installing ??= () async {
     try {
+      if (Platform.isAndroid) return await _phoneSetUp(report, update: update);
       if (!isDesktop) throw const FriendlyError(_unsupported, code: 'UNSUPPORTED');
       _found.clear();
       final builds = _builds();
@@ -254,4 +262,78 @@ Future<void> installTools(void Function(String) report, {bool update = false}) {
       _installing = null;
     }
   }();
+}
+
+// ---------- Android: yt-dlp runs inside the app (see OnlineEngine.kt) ----------
+
+const _phone = MethodChannel('ascii_music/online');
+int _phoneRuns = 0;
+
+/// Online mode on a phone is off until it is set up; this file remembers that.
+Future<File> _phoneMarker() async => File(p.join(await _toolsDir(), 'online_on'));
+Future<bool> _phoneOn() async => (await _phoneMarker()).exists();
+
+Future<void> _phoneSetUp(void Function(String) report, {bool update = false}) async {
+  try {
+    report('Unpacking the online engine…');
+    await _phone.invokeMethod<String>('init').timeout(const Duration(minutes: 3));
+    try {
+      await _phoneUpdate(report);
+    } catch (_) {
+      // The copy inside the app still searches, but YouTube refuses many of its downloads:
+      // only a requested update has to succeed; setting up goes on and a later one can retry.
+      if (update) rethrow;
+    }
+    final marker = await _phoneMarker();
+    await marker.parent.create(recursive: true);
+    await marker.writeAsString('on');
+    report('');
+  } on PlatformException catch (error) {
+    throw FriendlyError(_phoneError(error, 'Online mode could not be set up.'));
+  } on TimeoutException {
+    throw const FriendlyError('Setting up took too long. Check the connection and try again.', code: 'TIMEOUT');
+  }
+}
+
+/// Puts the newest yt-dlp release into the engine. It comes from the release's direct download
+/// link and is checked against the release's SHA-256 list, as on a computer. GitHub's API, which
+/// the engine's own updater asks, turns away phones that share an address once it is busy:
+/// that updater is only the fallback.
+Future<void> _phoneUpdate(void Function(String) report) async {
+  report('Downloading the latest yt-dlp…');
+  final temp = await Directory(await tempDir()).createTemp('ascii-music-ytdlp-');
+  try {
+    final file = await _download(_ytDlpRelease, 'yt-dlp', 'SHA2-256SUMS', temp.path, report);
+    await _phone.invokeMethod<String>('install', {'path': file}).timeout(const Duration(minutes: 1));
+  } catch (_) {
+    await _phone.invokeMethod<String>('update').timeout(const Duration(minutes: 3));
+  } finally {
+    await temp.delete(recursive: true).catchError((_) => temp);
+  }
+}
+
+Future<String> _phoneRun(List<String> args, Duration timeout) async {
+  final id = 'run${++_phoneRuns}';
+  try {
+    // Python starts slowly on a phone: allow twice the desktop time.
+    final out = await _phone.invokeMethod<String>('run', {
+      'args': ['--ignore-config', ...args],
+      'id': id,
+    }).timeout(timeout * 2);
+    return out ?? '';
+  } on TimeoutException {
+    await _phone.invokeMethod('kill', {'id': id}).catchError((_) => null);
+    rethrow;
+  } on PlatformException catch (error) {
+    throw FriendlyError(_phoneError(error, 'yt-dlp could not do that.'));
+  }
+}
+
+/// The last "ERROR:" line yt-dlp printed, or a plain fallback.
+String _phoneError(PlatformException error, String fallback) {
+  final lines = const LineSplitter().convert(error.message ?? '').map((line) => line.trim()).where((line) => line.isNotEmpty).toList();
+  final last = lines.lastWhere((line) => line.startsWith('ERROR:'), orElse: () => lines.isEmpty ? '' : lines.last);
+  if (last.isEmpty) return fallback;
+  final text = last.replaceFirst(RegExp(r'^ERROR:\s*(\[[^\]]+\]\s*)?'), '');
+  return text.length > 200 ? '${text.substring(0, 200)}…' : text;
 }

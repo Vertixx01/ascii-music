@@ -30,13 +30,30 @@ android {
         versionName = flutter.versionName
     }
 
+    // The online engine's Python is stored as native libraries that must be unpacked on install.
+    packaging {
+        jniLibs {
+            useLegacyPackaging = true
+            // Flutter does not build for 32-bit x86, so a copy of Python for it would be dead weight.
+            excludes += "lib/x86/**"
+        }
+    }
+
     buildTypes {
         release {
             // TODO: Add your own signing config for the release build.
             // Signing with the debug keys for now, so `flutter run --release` works.
             signingConfig = signingConfigs.getByName("debug")
+            // Code shrinking renames classes the online engine looks up by name, which breaks it.
+            isMinifyEnabled = false
+            isShrinkResources = false
         }
     }
+}
+
+dependencies {
+    // yt-dlp with its own Python, for online mode on phones (the same engine Lumora uses).
+    implementation("io.github.junkfood02.youtubedl-android:library:0.18.1")
 }
 
 flutter {

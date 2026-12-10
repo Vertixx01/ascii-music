@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter/widgets.dart';
 
@@ -38,7 +39,10 @@ class OnlinePanel extends PanelModel {
   void open() {
     app.closePanels();
     super.open();
+    if (!app.onlineReady) status = '';
     WidgetsBinding.instance.addPostFrameCallback((_) {
+      // Until online mode is set up the box shows the setup button, not the search field.
+      if (!app.onlineReady) return;
       focus.requestFocus();
       input.selection = TextSelection(baseOffset: 0, extentOffset: input.text.length);
     });
@@ -57,6 +61,25 @@ class OnlinePanel extends PanelModel {
     super.dispose();
   }
 
+  bool settingUp = false;
+
+  /// The one-time setup, from the panel's own button: yt-dlp and ffmpeg on a computer, storage
+  /// and a connection check on a phone.
+  Future<void> setUp() async {
+    if (settingUp) return;
+    settingUp = true;
+    notifyListeners();
+    final ok = await app.setUpOnline(_status);
+    settingUp = false;
+    if (ok && !app.onlineReady) _status('! Setup did not finish. Try again.');
+    notifyListeners();
+    if (ok) {
+      if (Ui.touch) return;
+      WidgetsBinding.instance.addPostFrameCallback((_) => focus.requestFocus());
+    }
+  }
+
+  /// Shows what an install of the tools is doing, while the panel is open.
   void note(String text) {
     if (text.isNotEmpty && isOpen) _status(text);
   }
@@ -108,6 +131,8 @@ class OnlinePanel extends PanelModel {
     }
     _query = query;
     _busy = false;
+    // On a phone the keyboard would hide the results.
+    if (Ui.touch && results.isNotEmpty) focus.unfocus();
     _select(0);
   }
 
@@ -117,9 +142,9 @@ class OnlinePanel extends PanelModel {
     var file = fetched[track.url];
     if (file == null) {
       _busy = true;
-      _status('Getting "${track.title}". This can take a minute…');
+      _status('Getting "${track.title}"…');
       try {
-        file = await app.fetchTrack(track, listName);
+        file = await app.fetchTrack(track, folder: listName, progress: _status);
       } catch (error) {
         _busy = false;
         _status(errorText(error));
@@ -127,9 +152,13 @@ class OnlinePanel extends PanelModel {
       }
       fetched[track.url] = file;
       _busy = false;
-      _status('');
     }
-    await app.addPaths([file], playExisting: true);
+    _status('Starting playback…');
+    await app.addPaths([file]);
+    final index = app.queue.indexWhere((item) => item.path == file);
+    // Also when it is already the current entry but not playing (it could not be played before it was fetched).
+    if (index >= 0 && (index != app.current || !app.player.playing || app.player.duration <= 0)) await app.playIndex(index);
+    _status('');
     close();
   }
 
@@ -209,6 +238,11 @@ class OnlinePanel extends PanelModel {
     }
   }
 
+  /// Selects a row without acting on it (a long press on touch screens), for the actions below.
+  void pick(int n) {
+    _select(n);
+  }
+
   void tap(int n) {
     _select(n);
     unawaited(get());
@@ -229,6 +263,8 @@ class OnlinePanel extends PanelModel {
         close();
       case 'ArrowDown' || 'ArrowUp':
         if (results.isNotEmpty) _select((selected + (key.key == 'ArrowDown' ? 1 : -1) + results.length) % results.length);
+      case 'Enter' when !app.onlineReady:
+        unawaited(setUp());
       case 'Enter':
         if (input.text.trim() != _query) {
           unawaited(search());
@@ -254,6 +290,7 @@ class OnlineBox extends StatelessWidget {
     final palette = Palette.of(context);
     final c = palette.colors;
     final hasSpotify = PluginRegistry.activeForCapability('spotify-playlists') != null;
+    if (!panel.app.onlineReady) return _SetupBox(panel);
     return BoxFrame(title: 'online', widthCh: 88, children: [
       SearchRow(
         prompt: '>',
@@ -284,6 +321,7 @@ class OnlineBox extends StatelessWidget {
                       key: panel.rowKey(n),
                       selected: selected,
                       onTap: () => panel.tap(n),
+                      onLongPress: () => panel.pick(n),
                       padding: EdgeInsets.symmetric(horizontal: 2 * Ui.ch),
                       child: Row(children: [
                         Txt('${n + 1}'.padLeft(panel.results.length >= 100 ? 3 : 2, '0'), color: c.dim, ellipsis: false),
@@ -318,4 +356,40 @@ class OnlineBox extends StatelessWidget {
       ]),
     ]);
   }
+}
+
+/// Before the first search: what online mode needs here, and one button that sets it up.
+class _SetupBox extends StatelessWidget {
+  const _SetupBox(this.panel);
+  final OnlinePanel panel;
+
+  @override
+  Widget build(BuildContext context) {
+    final accent = Palette.of(context).accent;
+    final lines = _phone
+        ? const [
+            'Search YouTube Music, or paste a Spotify or YouTube link, and the track is saved to your Music folder and played.',
+            'Setting up asks for leave to save music, unpacks the online engine that comes with the app and downloads the latest yt-dlp into it (a few MB).',
+          ]
+        : const [
+            'Search YouTube Music, or paste a Spotify or YouTube link, and the track is saved to your music and played.',
+            'Online mode needs two free programs, yt-dlp and ffmpeg. Setting up downloads them for this app only (about 100 MB).',
+          ];
+    return BoxFrame(title: 'online', widthCh: 64, children: [
+      Padding(
+        padding: EdgeInsets.fromLTRB(2 * Ui.ch, 12, 2 * Ui.ch, 4),
+        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          Txt('Set up online mode', color: Ui.bright, ellipsis: false),
+          const SizedBox(height: 10),
+          for (final line in lines) ...[Txt(line, ellipsis: false), const SizedBox(height: 8)],
+          const SizedBox(height: 4),
+          if (panel.settingUp) Txt('working…', color: accent, ellipsis: false),
+        ]),
+      ),
+      StatusLine(panel.status),
+      Hints(panel.settingUp ? const [('esc', 'close')] : const [('enter', 'set up online mode'), ('esc', 'close')]),
+    ]);
+  }
+
+  static bool get _phone => Platform.isAndroid;
 }

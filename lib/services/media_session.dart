@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:audio_service/audio_service.dart';
+import 'package:audio_session/audio_session.dart';
 import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart';
 import 'package:path/path.dart' as p;
@@ -10,21 +11,27 @@ import '../core/models.dart';
 
 /// What the system's media controls can ask the app to do.
 class MediaCommands {
-  const MediaCommands({required this.play, required this.pause, required this.next, required this.previous, required this.seek});
+  const MediaCommands({required this.play, required this.pause, required this.next, required this.previous, required this.seek, required this.playing});
   final void Function() play;
   final void Function() pause;
   final void Function() next;
   final void Function() previous;
   final void Function(double seconds) seek;
+
+  /// Whether something is playing now.
+  final bool Function() playing;
 }
 
 /// The track and play state as the operating system shows them: the Windows media overlay,
 /// macOS Now Playing, MPRIS on Linux, the notification and lock screen on Android and iOS.
 /// Media keys and those controls come back through [MediaCommands].
 class MediaSession {
-  MediaSession._(this._handler);
+  MediaSession._(this._handler, this._audio);
 
   final _Handler _handler;
+
+  /// The phone's audio focus (Android and iOS only): calls, other apps, unplugged headphones.
+  final AudioSession? _audio;
   String _itemId = '';
   bool _playing = false;
   double _position = -1;
@@ -35,18 +42,47 @@ class MediaSession {
   /// Starts the session; null where the platform has none or it fails to start.
   static Future<MediaSession?> start(MediaCommands commands) async {
     try {
+      final audio = Platform.isAndroid || Platform.isIOS ? await _phoneAudio(commands) : null;
       final handler = await AudioService.init(
         builder: () => _Handler(commands),
         config: const AudioServiceConfig(
           androidNotificationChannelId: 'media.vertixx.ascii_music.playback',
           androidNotificationChannelName: 'Playback',
-          androidNotificationIcon: 'mipmap/ic_launcher',
+          androidNotificationIcon: 'drawable/ic_notification',
           androidStopForegroundOnPause: true,
         ),
       );
-      return MediaSession._(handler);
+      return MediaSession._(handler, audio);
     } catch (error) {
       debugPrint('media session unavailable: $error');
+      return null;
+    }
+  }
+
+  /// Steps aside for calls and other apps' sound, picking up again afterwards, and stops rather
+  /// than play out loud when headphones are pulled out.
+  static Future<AudioSession?> _phoneAudio(MediaCommands commands) async {
+    try {
+      final session = await AudioSession.instance;
+      await session.configure(const AudioSessionConfiguration.music());
+      var resume = false;
+      session.interruptionEventStream.listen((event) {
+        if (event.begin) {
+          if (event.type != AudioInterruptionType.duck && commands.playing()) {
+            resume = true;
+            commands.pause();
+          }
+        } else if (resume) {
+          resume = false;
+          if (event.type == AudioInterruptionType.pause && !commands.playing()) commands.play();
+        }
+      });
+      session.becomingNoisyEventStream.listen((_) {
+        if (commands.playing()) commands.pause();
+      });
+      return session;
+    } catch (error) {
+      debugPrint('audio session unavailable: $error');
       return null;
     }
   }
@@ -104,6 +140,7 @@ class MediaSession {
     final expected = _position + (_playing ? elapsed * _rate : 0);
     final jumped = _position < 0 || (position - expected).abs() > 1;
     if (playing == _playing && rate == _rate && hasNext == _hasNext && !jumped) return;
+    if (playing && !_playing) unawaited(_audio?.setActive(true));
     _playing = playing;
     _position = position;
     _rate = rate;

@@ -143,6 +143,11 @@ class Playlists extends PanelModel {
     app.toast('playlist $name');
   }
 
+  /// Selects a row without acting on it (a long press on touch screens), for the actions below.
+  void pick(int n) {
+    _select(n);
+  }
+
   void tap(int n) {
     selected = n;
     load(false);
@@ -360,7 +365,13 @@ class PlaylistsBox extends StatelessWidget {
           child: totalRows == 0
               ? Padding(
                   padding: EdgeInsets.symmetric(horizontal: 2 * Ui.ch, vertical: 9),
-                  child: Txt('No playlists yet. Save the queue, import an .m3u file, or connect Spotify.', color: c.dim, ellipsis: false),
+                  child: Txt(
+                    Ui.touch
+                        ? 'No playlists yet. Save the queue or import an .m3u file with the buttons below, or connect Spotify.'
+                        : 'No playlists yet. Press s to save the queue, i to import an .m3u file, or connect Spotify.',
+                    color: c.dim,
+                    ellipsis: false,
+                  ),
                 )
               : ListView.builder(
                   padding: const EdgeInsets.symmetric(vertical: 6),
@@ -373,6 +384,7 @@ class PlaylistsBox extends StatelessWidget {
                         key: panel.rowKey(idx),
                         selected: idx == panel.selected,
                         onTap: () => panel.tap(idx),
+                        onLongPress: () => panel.pick(idx),
                         padding: EdgeInsets.symmetric(horizontal: 2 * Ui.ch),
                         child: Row(children: [
                           Txt(' *', color: c.dim, ellipsis: false),
@@ -389,6 +401,7 @@ class PlaylistsBox extends StatelessWidget {
                       key: panel.rowKey(idx),
                       selected: idx == panel.selected,
                       onTap: () => panel.tap(idx),
+                      onLongPress: () => panel.pick(idx),
                       padding: EdgeInsets.symmetric(horizontal: 2 * Ui.ch),
                       child: Row(children: [
                         Txt('${n + 1}'.padLeft(2, '0'), color: c.dim, ellipsis: false),

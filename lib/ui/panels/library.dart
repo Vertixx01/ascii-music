@@ -50,7 +50,8 @@ class Library extends PanelModel {
   void onOpen() {
     input.clear();
     _filter();
-    WidgetsBinding.instance.addPostFrameCallback((_) => focus.requestFocus());
+    // On touch screens the keyboard would cover the albums: the filter waits for a tap.
+    if (!Ui.touch) WidgetsBinding.instance.addPostFrameCallback((_) => focus.requestFocus());
     unawaited(scan());
   }
 
@@ -84,6 +85,7 @@ class Library extends PanelModel {
     }
     scanning = albums.isEmpty;
     notifyListeners();
+    await app.storageAccess();
     var tracks = <LibraryTrack>[];
     try {
       tracks = await files.scanLibrary();
@@ -139,7 +141,7 @@ class Library extends PanelModel {
   }
 
   String get message {
-    if (!hasFolder) return 'No music folder is set. Choose a folder to scan your albums.';
+    if (!hasFolder) return 'No music folder is set. ${Ui.touch ? 'Tap folder…' : 'Press enter or click folder…'} to choose the folder your music is in.';
     if (scanning) return 'Reading the music folder…';
     if (albums.isEmpty) return 'No audio files were found in the music folder.';
     if (shown.isEmpty) return 'No artist or album matches that.';
@@ -370,6 +372,8 @@ class _TileState extends State<_Tile> {
       onExit: (_) => setState(() => _hovered = false),
       child: GestureDetector(
         onTap: () => library.tap(widget.index, Keypress.shiftHeld),
+        // On touch screens a long press selects, for "add to queue".
+        onLongPress: Ui.touch ? () => library.select(widget.index) : null,
         child: Container(
           width: _tile + 2 * Ui.ch,
           padding: EdgeInsets.fromLTRB(Ui.ch, 6, Ui.ch, 3),

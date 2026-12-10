@@ -5,6 +5,7 @@ import 'dart:math' as math;
 
 import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_soloud/flutter_soloud.dart';
 import 'package:path/path.dart' as p;
 
@@ -317,36 +318,50 @@ class Player {
     return _soloud.loadFile(file, mode: mode);
   }
 
-  /// A format the engine cannot decode (AAC in an .m4a, say) is turned into FLAC by ffmpeg first.
+  static const _undecodable = {'.m4a', '.aac', '.mp4', '.opus', '.webm'};
+
+  /// A format the engine cannot decode (AAC in an .m4a, Opus) is turned into something it can: FLAC
+  /// by ffmpeg on a computer, WAV by the phone's own decoders on Android.
   Future<String> _decoded(String file) async {
-    if (!isDesktop || !await hasTool(ToolName.ffmpeg)) {
+    final android = Platform.isAndroid;
+    if (!android && (!isDesktop || !await hasTool(ToolName.ffmpeg))) {
       throw FriendlyError('This ${p.extension(file).replaceFirst('.', '').toUpperCase()} file cannot be played here${isDesktop ? ' without ffmpeg (settings, online search installs it)' : ''}.');
     }
     final stat = await File(file).stat();
     final key = sha1.convert(utf8.encode('$file|${stat.size}|${stat.modified.millisecondsSinceEpoch}'));
     final dir = Directory(p.join(await tempDir(), 'ascii-music-decoded'));
     await dir.create(recursive: true);
-    final out = p.join(dir.path, '$key.flac');
+    final kind = android ? 'wav' : 'flac';
+    final out = p.join(dir.path, '$key.$kind');
     if (!await exists(out)) {
+      final partial = '$out.part.$kind';
       decoding.value = true;
       try {
-        final partial = '$out.part.flac';
-        await tool(ToolName.ffmpeg, ['-y', '-loglevel', 'error', '-i', file, '-map', '0:a:0', '-c:a', 'flac', partial], const Duration(minutes: 3));
+        if (android) {
+          try {
+            await const MethodChannel('ascii_music/app').invokeMethod<String>('decode', {'input': file, 'output': partial});
+          } on PlatformException catch (error) {
+            throw FriendlyError('This ${p.extension(file).replaceFirst('.', '').toUpperCase()} file could not be decoded: ${error.message}');
+          }
+        } else {
+          await tool(ToolName.ffmpeg, ['-y', '-loglevel', 'error', '-i', file, '-map', '0:a:0', '-c:a', 'flac', partial], const Duration(minutes: 3));
+        }
         await File(partial).rename(out);
-        unawaited(_trimDecoded(dir, keep: out));
       } finally {
         decoding.value = false;
       }
+      // WAV is large: a phone keeps only the last few.
+      unawaited(_trimDecoded(dir, keep: out, count: android ? 3 : 8));
     }
     return out;
   }
 
-  /// Keeps the decoded copies to the eight most recent, so the cache cannot grow without end.
-  Future<void> _trimDecoded(Directory dir, {required String keep}) async {
+  /// Keeps the decoded copies to the most recent few, so the cache cannot grow without end.
+  Future<void> _trimDecoded(Directory dir, {required String keep, required int count}) async {
     try {
-      final files = await dir.list().where((entry) => entry is File && entry.path.endsWith('.flac')).cast<File>().toList();
+      final files = await dir.list().where((entry) => entry is File && !entry.path.contains('.part.')).cast<File>().toList();
       final dated = [for (final file in files) (file, (await file.stat()).modified)]..sort((a, b) => b.$2.compareTo(a.$2));
-      for (final (file, _) in dated.skip(8)) {
+      for (final (file, _) in dated.skip(count)) {
         if (file.path != keep) await file.delete().catchError((_) => file);
       }
     } catch (_) {
@@ -398,6 +413,8 @@ class Player {
     String played = file;
     AudioSource source;
     try {
+      // Formats the engine is known not to read go straight to the decoder.
+      if (_undecodable.contains(p.extension(file).toLowerCase())) throw const FormatException();
       source = await _open(file);
     } catch (_) {
       played = await _decoded(file);

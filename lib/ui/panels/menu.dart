@@ -72,8 +72,9 @@ class Menu extends ChangeNotifier implements Panel {
 
   void activate(int dir) {
     final item = _items[index];
-    if (item.close) close();
+    // Run first, so a box opened from here knows it came from this menu.
     item.run(dir);
+    if (item.close) close();
     notifyListeners();
   }
 
@@ -131,6 +132,7 @@ class MenuBox extends StatelessWidget {
             onEnter: () => menu.select(at),
             onTap: () {
               menu.select(at);
+              // A stepper row is changed with its own - and + so a click can't only ever go up.
               if (!item.stepper) menu.activate(1);
             },
             padding: EdgeInsets.only(left: 4 * Ui.ch, right: 2 * Ui.ch),
@@ -139,8 +141,9 @@ class MenuBox extends StatelessWidget {
               SizedBox(width: Ui.ch),
               Txt(value, color: value == 'off' ? c.dim : palette.accent, ellipsis: false),
               SizedBox(width: Ui.ch),
+              // On touch screens there are no keys to show, and the steppers get room for a thumb.
               SizedBox(
-                width: 4 * Ui.ch,
+                width: Ui.touch ? (item.stepper ? 9 * Ui.ch : 0) : 4 * Ui.ch,
                 child: item.stepper
                     ? Row(mainAxisAlignment: MainAxisAlignment.end, children: [
                         for (final dir in [-1, 1])
@@ -152,7 +155,9 @@ class MenuBox extends StatelessWidget {
                             },
                           ),
                       ])
-                    : Txt(item.key == null ? '' : (item.key == ' ' ? 'space' : item.key!), color: c.dim, align: TextAlign.right),
+                    : Ui.touch
+                        ? null
+                        : Txt(item.key == null ? '' : (item.key == ' ' ? 'space' : item.key!), color: c.dim, align: TextAlign.right),
               ),
             ]),
           ),
@@ -197,8 +202,13 @@ class _StepButtonState extends State<_StepButton> {
       child: GestureDetector(
         onTap: widget.onTap,
         child: Container(
-          width: 2 * Ui.ch,
-          color: _hovered ? accent : null,
+          width: Ui.touch ? 4 * Ui.ch : 2 * Ui.ch,
+          height: Ui.touch ? 26 : null,
+          margin: Ui.touch ? EdgeInsets.only(left: Ui.ch / 2) : null,
+          decoration: BoxDecoration(
+            color: _hovered ? accent : null,
+            border: Ui.touch ? Border.all(color: c.rule) : null,
+          ),
           alignment: Alignment.center,
           child: Txt(widget.label, color: _hovered ? c.bg : c.fg, ellipsis: false),
         ),

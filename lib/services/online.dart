@@ -5,12 +5,15 @@
  *   Spotify link    -> the public page's embedded data (no account or key), then the closest
  *                      YouTube Music song by title, length, artists and album
  *   fetch           -> yt-dlp for the audio, ffmpeg to write tags and cover, timed lyrics as .lrc
+ *                      (computers); on phones, YouTube's Opus audio repackaged with its tags and
+ *                      cover as an .opus file, in Dart (no programs to install)
  *
- * Needs yt-dlp and ffmpeg: on the PATH, or the copies the app installs for itself (see tools.dart).
+ * Computers need yt-dlp and ffmpeg: on the PATH, or the copies the app installs for itself (see tools.dart).
  */
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
 import 'dart:math' as math;
 
 import 'package:http/http.dart' as http;
@@ -20,6 +23,7 @@ import '../core/models.dart';
 import 'files.dart' show fileSafe;
 import 'paths.dart';
 import 'tools.dart';
+import 'webm_opus.dart';
 
 const _desktopUa = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36';
 const _mobileUa = 'Mozilla/5.0 (Linux; Android 14) Mobile';
@@ -485,20 +489,22 @@ Future<String?> _saveCover(String url, String folder) async {
 
 /// Fetches the track into the download folder (or a playlist's folder inside it) as a tagged MP3
 /// with cover, plus `lyrics/<name>.lrc` when lyrics exist and are wanted. Resolves to the file.
-Future<String> downloadOnline(OnlineTrack track, String root, {bool withLyrics = true, String folder = ''}) => _guard(() async {
+Future<String> downloadOnline(OnlineTrack track, String root, {bool withLyrics = true, String folder = '', void Function(String)? progress}) => _guard(() async {
       final dir = folder.isNotEmpty ? playlistDir(root, folder) : root;
       await Directory(dir).create(recursive: true);
       final rawName = '${track.artist.isNotEmpty ? '${track.artist.split(', ').first} - ' : ''}${track.title}';
       final safe = fileSafe(rawName, '', maxLength: 150, replacement: '');
       final name = safe.isNotEmpty ? safe : (track.videoId.isNotEmpty ? track.videoId : 'track');
-      final target = p.join(dir, '$name.mp3');
+      // Computers save MP3 (yt-dlp and ffmpeg); phones save the Opus audio as it comes.
+      final kind = isDesktop ? 'mp3' : 'opus';
+      final target = p.join(dir, '$name.$kind');
       return _withTargetLock(target, () async {
         Directory? temp;
         try {
           // Already fetched on an earlier run: play that.
           if (await exists(target)) return target;
           // Fetched before outside this playlist: copy it in, with its lyrics, instead of fetching again.
-          final earlier = p.join(root, '$name.mp3');
+          final earlier = p.join(root, '$name.$kind');
           if (dir != root && await exists(earlier)) {
             await File(earlier).copy(target);
             for (final ext in ['.lrc', '.ttml']) {
@@ -520,6 +526,12 @@ Future<String> downloadOnline(OnlineTrack track, String root, {bool withLyrics =
         }
 
         temp = await Directory(await tempDir()).createTemp('ascii-music-');
+        if (!isDesktop) {
+          // Android keeps text files out of the Music folder: the lyrics travel inside the track.
+          final lyrics = withLyrics ? await _lyricsFor(videoId).catchError((_) => null) : null;
+          // Awaited here, so the temp folder is removed only once the fetch is done with it.
+          return await _fetchOpus(videoId, track, cover, temp.path, target, progress, lyrics: lyrics);
+        }
         await tool(
           ToolName.ytDlp,
           [
@@ -546,17 +558,89 @@ Future<String> downloadOnline(OnlineTrack track, String root, {bool withLyrics =
           await tool(ToolName.ffmpeg, ['-y', '-loglevel', 'error', '-i', audio, '-map', '0:a', '-c', 'copy', '-id3v2_version', '3', ...tags, tagged], const Duration(minutes: 2));
         }
         await File(tagged).copy(target);
-
-        final lyrics = withLyrics ? await _lyricsFor(videoId).catchError((_) => null) : null;
-        if (lyrics != null) {
-          // Lyrics live in their own folder so the download folder stays a plain list of tracks.
-          final lyricsDir = p.join(dir, 'lyrics');
-          await Directory(lyricsDir).create(recursive: true);
-          await File(p.join(lyricsDir, '$name.lrc')).writeAsString(lyrics);
-        }
+        await _saveLyrics(withLyrics, videoId, dir, name);
           return target;
         } finally {
           await temp?.delete(recursive: true).catchError((_) => temp!);
         }
       });
     });
+
+Future<void> _saveLyrics(bool wanted, String videoId, String dir, String name) async {
+  final lyrics = wanted ? await _lyricsFor(videoId).catchError((_) => null) : null;
+  if (lyrics == null) return;
+  try {
+    // Lyrics live in their own folder so the download folder stays a plain list of tracks.
+    final lyricsDir = p.join(dir, 'lyrics');
+    await Directory(lyricsDir).create(recursive: true);
+    await File(p.join(lyricsDir, '$name.lrc')).writeAsString(lyrics);
+  } catch (_) {
+    // A phone may refuse a text file in its Music folder; the lyrics are found online again later.
+  }
+}
+
+/// Phones: yt-dlp (inside the app) fetches YouTube's Opus audio as it is, since a phone has no
+/// ffmpeg; it is then repackaged here as an Ogg Opus file with its tags and cover. Resolves to
+/// the saved file: [target], or the same name as .m4a when YouTube offered no Opus.
+Future<String> _fetchOpus(String videoId, OnlineTrack track, String cover, String temp, String target, void Function(String)? progress, {String? lyrics}) async {
+  progress?.call('Downloading "${track.title}"…');
+  // YouTube refuses some songs (HTTP 403, "page needs to be reloaded", no audio offered) to
+  // one YouTube player and not another: the same download is tried as each in turn.
+  // Opus is asked of the players that usually have it first, since only an Opus file can carry
+  // the cover, tags and lyrics here; after that any player's AAC copy will do.
+  const opus = 'bestaudio[acodec=opus]';
+  const any = 'bestaudio[acodec=opus]/bestaudio[ext=m4a]/bestaudio';
+  const attempts = [(null, opus), ('visionos', opus), (null, any), ('visionos', any), ('tv', any), ('web_safari', any), ('android_vr', any), ('ios', any)];
+  FriendlyError? first;
+  for (var i = 0; i < attempts.length; i++) {
+    final (player, format) = attempts[i];
+    try {
+      await tool(ToolName.ytDlp, [
+        '--no-playlist',
+        '--no-warnings',
+        // Smaller requests are refused less often than one for the whole file.
+        '--http-chunk-size', '10M',
+        if (player != null) ...['--extractor-args', 'youtube:player_client=$player'],
+        '-f',
+        format,
+        '-o',
+        p.join(temp, 'audio.%(ext)s'),
+        'https://music.youtube.com/watch?v=$videoId',
+      ], const Duration(minutes: 10));
+      break;
+    } on FriendlyError catch (error) {
+      // A missing Opus copy is expected; any other failure's reason is the one worth showing.
+      if (format != opus) first ??= error;
+      if (i == attempts.length - 1) throw first ?? error;
+      if (format != opus) progress?.call('YouTube refused that copy; trying another way…');
+      // Drop what the refused attempt left half-written.
+      await for (final entry in Directory(temp).list()) {
+        if (entry is File) await entry.delete().catchError((_) => entry);
+      }
+    }
+  }
+  final audio = await Directory(temp).list().where((entry) => entry is File && p.basename(entry.path).startsWith('audio.')).cast<File>().toList().then((found) => found.firstOrNull);
+  if (audio == null) throw const FriendlyError('yt-dlp finished without saving the audio.');
+  if (p.extension(audio.path).toLowerCase() != '.webm') {
+    // AAC in an .m4a: kept as it came (untagged); the player decodes it with the phone's own codecs.
+    final m4a = p.setExtension(target, '.m4a');
+    await audio.copy(m4a);
+    return m4a;
+  }
+  progress?.call('Saving "${track.title}"…');
+  final picture = await _saveCover(cover.isNotEmpty ? cover : 'https://i.ytimg.com/vi/$videoId/hqdefault.jpg', temp);
+  final pictureBytes = picture == null ? null : await File(picture).readAsBytes();
+  final webm = await audio.readAsBytes();
+  final tags = {'title': track.title, 'artist': track.artist, 'album': track.album, 'lyrics': ?lyrics};
+  try {
+    // Repackaging a whole track takes a moment: off the thread that draws the screen.
+    final ogg = await Isolate.run(() => webmToOggOpus(webm, tags: tags, cover: pictureBytes));
+    // Built in the temp folder and copied in whole: Android refuses a ".part" file in Music.
+    final built = p.join(temp, 'out.opus');
+    await File(built).writeAsBytes(ogg, flush: true);
+    await File(built).copy(target);
+  } on FormatException catch (error) {
+    throw FriendlyError('The audio YouTube sent could not be read (${error.message}).');
+  }
+  return target;
+}

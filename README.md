@@ -69,7 +69,7 @@ The covers, track names and lyrics in these pictures were generated for the scre
 
 ## Download
 
-Get the build for your system from the [latest release](https://github.com/Vertixx01/ascii-music/releases/latest): a `.zip` for Windows, a `.zip` with the app for macOS, a `.tar.gz` for Linux and an `.apk` for Android. Unzip and run `ascii_music`. The Windows and macOS builds are not code-signed, so the system warns you the first time you open them.
+Get the build for your system from the [latest release](https://github.com/Vertixx01/ascii-music/releases/latest): an installer (`ascii-music-Setup-<version>.exe`) or a `.zip` for Windows, a `.zip` with the app for macOS, a `.tar.gz` for Linux and an `.apk` for Android. Unzip and run `ascii_music`. The Windows and macOS builds are not code-signed, so the system warns you the first time you open them.
 
 ## Run from source
 
@@ -202,6 +202,8 @@ flutter build linux       # on Linux:   build/linux/x64/release/bundle
 flutter build apk         # Android:    build/app/outputs/flutter-apk
 flutter build ios         # on a Mac, with Xcode and a signing team
 ```
+
+For the Windows installer, build the app and then run [Inno Setup](https://jrsoftware.org/isinfo.php) on `installer/windows.iss`; it writes `dist/ascii-music-Setup-<version>.exe`.
 
 Two workflows live in `.github/workflows`:
 

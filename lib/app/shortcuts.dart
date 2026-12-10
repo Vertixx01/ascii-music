@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter/services.dart';
 
@@ -11,6 +12,7 @@ import '../services/updater.dart' as updater;
 import '../ui/keys.dart';
 import '../ui/panels/equalizer.dart';
 import '../ui/panels/menu.dart';
+import '../ui/theme.dart';
 import 'controller.dart';
 
 /// Builds the main menu and settings menu for [app].
@@ -31,7 +33,7 @@ import 'controller.dart';
         run: (_) => app.show(app.playlists.open),
         close: true,
       ),
-      MenuItem(label: 'show queue', key: 'l', run: (_) => app.toggleQueue(true), close: true),
+      if (!Ui.touch) MenuItem(label: 'show queue', key: 'l', run: (_) => app.toggleQueue(true), close: true),
       MenuItem(label: 'clear queue', run: (_) => app.clearQueue()),
     ]),
     MenuSection('playback', [
@@ -46,13 +48,13 @@ import 'controller.dart';
       MenuItem(label: 'lyrics view', key: 'y', run: (_) => app.toggleLyrics(), close: true),
       MenuItem(label: 'cinema view', key: 'k', run: (_) => app.toggleCinema(), close: true),
       MenuItem(label: 'ambient mode', key: 'b', run: (_) => app.toggleAmbient(), close: true),
-      MenuItem(label: 'mini mode', key: 'i', run: (_) => app.toggleMini(), close: true),
+      if (isDesktop) MenuItem(label: 'mini mode', key: 'i', run: (_) => app.toggleMini(), close: true),
     ]),
     MenuSection('export', [
       MenuItem(label: 'save art as png…', key: 'e', run: (_) => unawaited(app.exportPng()), close: true),
       MenuItem(label: 'month recap card…', run: (_) => unawaited(app.exportRecap()), close: true),
       MenuItem(label: 'copy art as text', key: 'c', run: (_) => unawaited(app.copyText()), close: true),
-      MenuItem(label: 'record a clip', key: '.', value: () => '${settings.clipSeconds}s', run: (_) => unawaited(app.toggleRecord()), close: true),
+      if (isDesktop) MenuItem(label: 'record a clip', key: '.', value: () => '${settings.clipSeconds}s', run: (_) => unawaited(app.toggleRecord()), close: true),
     ]),
     MenuSection('app', [
       MenuItem(label: 'settings…', key: ',', run: (_) => app.show(app.settingsMenu.open), close: true),
@@ -60,7 +62,7 @@ import 'controller.dart';
       MenuItem(label: 'plugins…', key: 'P', value: () => '${PluginRegistry.all.length}', run: (_) => app.show(app.pluginsPanel.open), close: true),
       MenuItem(label: 'connections…', value: () => app.connectionsSummary, run: (_) => app.show(app.connections.open), close: true),
       MenuItem(label: 'setup guide…', run: (_) => app.openTour(), close: true),
-      MenuItem(label: 'keyboard shortcuts', key: '?', run: (_) => app.show(app.help.open), close: true),
+      MenuItem(label: Ui.touch ? 'gestures' : 'keyboard shortcuts', key: '?', run: (_) => app.show(app.help.open), close: true),
       MenuItem(label: 'about…', run: (_) => app.show(app.about.open), close: true),
     ]),
   ]);
@@ -123,21 +125,23 @@ import 'controller.dart';
         stepper: true,
       ),
       MenuItem(label: 'find online (lrclib.net)', value: () => onOff(settings.onlineLyrics), run: (_) => app.toggleOnlineLyrics()),
-      MenuItem(
-        label: 'save lyrics with fetched tracks',
-        value: () => onOff(settings.fetchLyrics),
-        run: (_) {
-          settings.fetchLyrics = !settings.fetchLyrics;
-          app.applySettings();
-        },
-      ),
+      // iPhones cannot fetch tracks, so the fetch options are for computers and Android.
+      if (isDesktop || Platform.isAndroid)
+        MenuItem(
+          label: 'save lyrics with fetched tracks',
+          value: () => onOff(settings.fetchLyrics),
+          run: (_) {
+            settings.fetchLyrics = !settings.fetchLyrics;
+            app.applySettings();
+          },
+        ),
       MenuItem(label: 'clear online lyrics cache', run: (_) => app.clearLyricsCache()),
     ]),
     MenuSection('folders', [
       MenuItem(label: 'music folder…', value: () => app.folderName(app.folders.music), run: (_) => unawaited(app.chooseMusicFolder())),
-      MenuItem(label: 'download folder…', value: () => app.folderName(app.folders.download), run: (_) => unawaited(app.chooseDownloadFolder())),
+      if (isDesktop || Platform.isAndroid) MenuItem(label: 'download folder…', value: () => app.folderName(app.folders.download), run: (_) => unawaited(app.chooseDownloadFolder())),
     ]),
-    if (isDesktop)
+    if (isDesktop || Platform.isAndroid)
       MenuSection('online search', [
         MenuItem(
           label: 'playlist downloads at once',
@@ -148,10 +152,10 @@ import 'controller.dart';
           },
         ),
         MenuItem(
-          label: 'yt-dlp and ffmpeg',
+          label: Platform.isAndroid ? 'yt-dlp (online engine)' : 'yt-dlp and ffmpeg',
           value: () => app.installNote.isNotEmpty
               ? 'working…'
-              : (app.tools_ == null ? '' : (app.toolsReady ? 'ready, enter updates' : 'missing, enter installs')),
+              : (app.tools_ == null ? '' : (app.toolsReady ? (Ui.touch ? 'ready, tap to update' : 'ready, enter updates') : (Ui.touch ? 'not set up, tap' : 'missing, enter installs'))),
           run: (_) => unawaited(app.installTools(update: true)),
         ),
       ]),

@@ -50,7 +50,13 @@ Future<Folders> readFolders() async {
   }
   String text(Object? value) => value is String ? value : '';
   final download = text(saved['download']);
-  return Folders(music: text(saved['music']), download: download.isNotEmpty ? download : p.join(await musicDir(), 'ascii-music'));
+  var music = text(saved['music']);
+  if (music.isEmpty && isMobile) {
+    // A phone has one obvious place for music: the shared Music folder (the app's own, on iOS).
+    final standard = await musicDir();
+    if (await Directory(standard).exists()) music = standard;
+  }
+  return Folders(music: music, download: download.isNotEmpty ? download : p.join(await musicDir(), 'ascii-music'));
 }
 
 Future<Folders> writeFolder(String which, String chosen) async {

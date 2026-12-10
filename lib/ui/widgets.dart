@@ -4,6 +4,7 @@ import 'package:flutter/gestures.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 
+import 'keys.dart';
 import 'theme.dart';
 
 /// One line of text in the UI font.
@@ -85,11 +86,14 @@ const _saturate13 = <double>[
 
 /// Something that reacts to the pointer: hover wash, click, optional selection marker.
 class Hover extends StatefulWidget {
-  const Hover({super.key, required this.child, this.onTap, this.onDoubleTap, this.selected = false, this.marker = true, this.padding, this.hoverColor, this.onEnter, this.builder});
+  const Hover({super.key, required this.child, this.onTap, this.onDoubleTap, this.onLongPress, this.selected = false, this.marker = true, this.padding, this.hoverColor, this.onEnter, this.builder});
 
   final Widget child;
   final VoidCallback? onTap;
   final VoidCallback? onDoubleTap;
+
+  /// On touch screens a long press picks a row out without acting on it.
+  final VoidCallback? onLongPress;
   final bool selected;
 
   /// Draw the accent bar on the left edge of a selected row.
@@ -123,8 +127,12 @@ class _HoverState extends State<Hover> {
         behavior: HitTestBehavior.opaque,
         onTap: widget.onTap,
         onDoubleTap: widget.onDoubleTap,
+        onLongPress: widget.onLongPress,
         child: Container(
-          padding: widget.padding,
+          // Rows get some height on touch screens, so a finger lands on the one it means.
+          padding: Ui.touch && widget.onTap != null
+              ? (widget.padding ?? EdgeInsets.zero).add(const EdgeInsets.symmetric(vertical: 6))
+              : widget.padding,
           decoration: BoxDecoration(
             color: color,
             border: widget.selected && widget.marker ? Border(left: BorderSide(color: palette.accent, width: 2)) : null,
@@ -212,28 +220,96 @@ class ActionBar extends StatelessWidget {
   }
 }
 
-/// A key name followed by what it does, as the boxes' footers show them.
+/// A key name followed by what it does, as the boxes' footers show them. The key can be clicked;
+/// on touch screens the hint becomes a button named for what it does, since there is no key to press.
 class KeyHint extends StatelessWidget {
   const KeyHint(this.keys, this.action, {super.key, this.onTap});
   final String keys;
   final String action;
+
+  /// What a click does; by default the same as pressing the key.
   final VoidCallback? onTap;
 
   @override
   Widget build(BuildContext context) {
     final c = Palette.of(context).colors;
+    final presses = KeyRelay.parse(keys);
+    if (Ui.touch) {
+      // No key is ever shown on a touch screen: each hint is a button named for what it does.
+      if (keys.isEmpty) return Txt(action.contains('key closes') ? 'tap outside to close' : action, color: c.dim, ellipsis: false);
+      // Enter is a box's main action: its button is drawn in the accent colour.
+      if (onTap != null || presses.length == 1) {
+        return _Chip(label: action, primary: keys == 'enter', onTap: onTap ?? () => KeyRelay.press(presses.single.$2));
+      }
+      // A pair of arrows that steps a value: one button each way.
+      return Row(mainAxisSize: MainAxisSize.min, children: [
+        for (final (n, (_, press)) in presses.indexed) ...[
+          if (n > 0) SizedBox(width: Ui.ch / 2),
+          _Chip(label: '$action ${press.key == 'ArrowLeft' || press.key == 'ArrowDown' ? '−' : '+'}', onTap: () => KeyRelay.press(press)),
+        ],
+      ]);
+    }
+    final tap = onTap ?? (presses.length == 1 ? () => KeyRelay.press(presses.single.$2) : null);
     final text = Text.rich(
       TextSpan(children: [
         TextSpan(text: keys, style: Ui.text(color: c.bright)),
-        TextSpan(text: keys.isEmpty ? action : ' $action', style: Ui.text(color: onTap != null ? c.fg : c.dim)),
+        TextSpan(text: keys.isEmpty ? action : ' $action', style: Ui.text(color: tap != null ? c.fg : c.dim)),
       ]),
       maxLines: 1,
       softWrap: false,
     );
-    if (onTap == null) return text;
+    // Clicking does what pressing the key would; arrow runs are left as text.
+    if (tap == null) return text;
     return MouseRegion(
       cursor: SystemMouseCursors.click,
-      child: GestureDetector(behavior: HitTestBehavior.opaque, onTap: onTap, child: text),
+      child: GestureDetector(behavior: HitTestBehavior.opaque, onTap: tap, child: text),
+    );
+  }
+}
+
+/// Whether a hint has anything to offer on a touch screen. Moving a selection with arrows, and
+/// keyboard-only moves, are left out: there a finger taps, scrolls or drags the row itself.
+bool shownOnTouch(String keys, String action) {
+  if (keys.isEmpty) return true;
+  final presses = KeyRelay.parse(keys);
+  if (presses.isEmpty) return false;
+  if (presses.length > 1 && const {'select', 'move', 'scroll'}.contains(action)) return false;
+  return true;
+}
+
+/// A finger-sized button on the grid: a word in a ruled box that lights while pressed.
+class _Chip extends StatefulWidget {
+  const _Chip({required this.label, required this.onTap, this.primary = false});
+  final String label;
+  final VoidCallback onTap;
+  final bool primary;
+
+  @override
+  State<_Chip> createState() => _ChipState();
+}
+
+class _ChipState extends State<_Chip> {
+  bool _pressed = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = Palette.of(context);
+    final c = palette.colors;
+    final accent = palette.accent;
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onTapDown: (_) => setState(() => _pressed = true),
+      onTapUp: (_) => setState(() => _pressed = false),
+      onTapCancel: () => setState(() => _pressed = false),
+      onTap: widget.onTap,
+      child: Container(
+        padding: EdgeInsets.symmetric(horizontal: 1.5 * Ui.ch, vertical: 6),
+        decoration: BoxDecoration(
+          color: _pressed ? accent : (widget.primary ? accent.withValues(alpha: 0.16) : c.hover),
+          border: Border.all(color: _pressed || widget.primary ? accent : c.rule),
+        ),
+        child: Txt(widget.label, color: _pressed ? c.bg : (widget.primary ? accent : c.bright), ellipsis: false),
+      ),
     );
   }
 }
@@ -248,9 +324,17 @@ class Hints extends StatelessWidget {
     final c = Palette.of(context).colors;
     return Container(
       width: double.infinity,
-      padding: EdgeInsets.symmetric(vertical: 6, horizontal: 2 * Ui.ch),
+      padding: EdgeInsets.symmetric(vertical: Ui.touch ? 8 : 6, horizontal: 2 * Ui.ch),
       decoration: BoxDecoration(border: Border(top: BorderSide(color: c.rule))),
-      child: Wrap(spacing: 2 * Ui.ch, runSpacing: 2, children: [for (final (keys, action) in pairs) KeyHint(keys, action)]),
+      child: Wrap(
+        spacing: Ui.touch ? Ui.ch : 2 * Ui.ch,
+        runSpacing: Ui.touch ? 6 : 2,
+        crossAxisAlignment: WrapCrossAlignment.center,
+        children: [
+          for (final (keys, action) in pairs)
+            if (!Ui.touch || shownOnTouch(keys, action)) KeyHint(keys, action),
+        ],
+      ),
     );
   }
 }
@@ -389,8 +473,11 @@ class MonoField extends StatelessWidget {
         selectionColor: palette.accent.withValues(alpha: 0.6),
         maxLines: 1,
         onChanged: onChanged,
-        onSubmitted: onSubmitted,
-        textInputAction: textInputAction ?? (onSubmitted != null ? TextInputAction.search : TextInputAction.done),
+        textInputAction: textInputAction ?? TextInputAction.search,
+        // The on-screen keyboard's search key does what enter does. (A hardware enter already
+        // reaches the shortcuts as a key press, so only touch screens need this.)
+        onEditingComplete: Ui.touch ? () {} : null,
+        onSubmitted: onSubmitted ?? (Ui.touch ? (_) => KeyRelay.press(const Keypress('Enter')) : null),
         inputFormatters: maxLength == null ? null : [_MaxLength(maxLength!)],
         autocorrect: false,
         enableSuggestions: false,

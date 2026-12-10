@@ -51,3 +51,5 @@ dist/
 bun.lock
 brag-output/
 brag-output-*/
+/dist/
+/android/build/

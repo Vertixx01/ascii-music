@@ -35,21 +35,23 @@ class Tour extends PanelModel {
         title: 'Welcome to ascii-music',
         text: () => [
           'It plays your music files and draws each cover as letters that move with the sound.',
-          'Five short steps set it up. Everything here can be changed later under settings (press , at any time).',
+          '${isDesktop ? 'Five' : 'Four'} short steps set it up. Everything here can be changed later under settings (${Ui.touch ? 'in the menu' : 'press , at any time'}).',
         ],
       ),
       TourStep(
         title: 'Where is your music?',
         text: () => [
-          'Pick the folder you keep music in. It is loaded into the queue every time the app starts, and it is what the library (j) shows.',
+          'Pick the folder you keep music in. It is loaded into the queue every time the app starts, and it is what the library${Ui.touch ? '' : ' (j)'} shows.',
           'You can skip this and open files or folders as you go.',
         ],
         actions: [TourAction('c', 'choose the music folder', app.chooseMusicFolder, value: () => app.folderName(app.folders.music))],
       ),
+      // Phones cannot fetch (no yt-dlp or ffmpeg there), so they have no use for this step.
+      if (isDesktop)
       TourStep(
         title: 'Where should fetched tracks go?',
         text: () => [
-          'Online search (d) saves what it fetches as MP3 files in this folder, with a lyrics folder inside it.',
+          'Online search${Ui.touch ? '' : ' (d)'} saves what it fetches as MP3 files in this folder, with a lyrics folder inside it.',
           if (isDesktop)
             'It needs two programs. If this computer has neither, the app downloads the official builds into its own folder (about 150 MB, once).'
           else
@@ -88,6 +90,22 @@ class Tour extends PanelModel {
         ],
         actions: [TourAction(' ', 'find lyrics online', app.toggleOnlineLyrics, value: () => onOff(app.settings.onlineLyrics))],
       ),
+      if (Ui.touch)
+        const TourStep(
+          title: 'Getting around',
+          text: _none,
+          keys: [
+            ('double tap', 'play or pause'),
+            ('swipe left', 'next track'),
+            ('swipe right', 'previous track'),
+            ('swipe up', 'queue'),
+            ('swipe down', 'lyrics'),
+            ('hold', 'menu'),
+            ('back', 'close what is open'),
+          ],
+          note: 'All of these are on the art. "gestures" in the menu lists the rest.',
+        )
+      else
       const TourStep(
         title: 'Ten keys worth knowing',
         text: _none,
@@ -206,7 +224,7 @@ class TourBox extends StatelessWidget {
         onTap: () => tour.run(action),
         padding: EdgeInsets.symmetric(horizontal: Ui.ch),
         child: Row(children: [
-          ConstrainedBox(constraints: BoxConstraints(minWidth: 5 * Ui.ch), child: Txt(action.key == ' ' ? 'space' : action.key, color: palette.accent, ellipsis: false)),
+          ConstrainedBox(constraints: BoxConstraints(minWidth: (Ui.touch ? 2 : 5) * Ui.ch), child: Txt(Ui.touch ? '>' : (action.key == ' ' ? 'space' : action.key), color: palette.accent, ellipsis: false)),
           SizedBox(width: 1.5 * Ui.ch),
           Expanded(child: Txt(action.label)),
           if (value.isNotEmpty) ...[SizedBox(width: 1.5 * Ui.ch), Txt(value, color: palette.accent, ellipsis: false)],
