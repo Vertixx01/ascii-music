@@ -315,6 +315,12 @@ class Player {
     final mp3 = p.extension(file).toLowerCase() == '.mp3';
     final size = await File(file).length();
     final mode = mp3 && size < 60 * 1024 * 1024 ? LoadMode.memory : LoadMode.disk;
+    if (Platform.isWindows && file.runes.any((rune) => rune > 0x7f)) {
+      // flutter_soloud turns the path into the system code page on Windows, and a character that page
+      // lacks (Japanese, on an English system) ends the whole app. Hand it the bytes under a plain name.
+      final bytes = await File(file).readAsBytes();
+      return _soloud.loadMem('file-${sha1.convert(utf8.encode(file))}${p.extension(file).toLowerCase()}', bytes, mode: mode);
+    }
     return _soloud.loadFile(file, mode: mode);
   }
 
