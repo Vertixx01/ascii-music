@@ -71,7 +71,7 @@ class Recorder {
       '-shortest', _out,
     ]);
     process.stderr.transform(const Utf8Decoder(allowMalformed: true)).listen(_errors.write);
-    process.stdout.drain<void>();
+    unawaited(process.stdout.drain<void>());
     _process = process;
     _startedAt = DateTime.now();
     final done = _done = Completer<String>();
@@ -110,14 +110,28 @@ class Recorder {
       // Frames are placed by the clock, so a slow capture repeats a frame instead of drifting.
       final due = (elapsed * _fps).floor() + 1;
       while (_written < due) {
+        if (_process != process) return;
         process.stdin.add(frame);
         _written++;
       }
-      await process.stdin.flush();
+      if (_process == process) await process.stdin.flush();
     } catch (_) {
       // A missed frame is repeated by the next one.
     } finally {
       _busy = false;
+    }
+  }
+
+  void dispose() {
+    _timer?.cancel();
+    _limit?.cancel();
+    final process = _process;
+    _process = null;
+    if (process != null) {
+      process.kill();
+      if (_done != null && !_done!.isCompleted) {
+        _done!.completeError(const FriendlyError('Recording cancelled.'));
+      }
     }
   }
 

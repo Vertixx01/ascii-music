@@ -44,3 +44,12 @@ app.*.map.json
 /android/app/profile
 /android/app/release
 release/
+
+# Leftover Node/Electron and scratch outputs
+node_modules/
+dist/
+bun.lock
+brag-output/
+brag-output-*/
+/dist/
+/android/build/

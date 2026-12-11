@@ -12,7 +12,6 @@ import '../theme.dart';
 import '../widgets.dart';
 import 'base.dart';
 
-/// Side of an album tile's cover on screen, in logical pixels.
 const _tile = 96.0;
 
 class Album {
@@ -41,7 +40,6 @@ class Library extends PanelModel {
   final focus = FocusNode();
   final scroll = ScrollController();
 
-  /// Covers are read one at a time, and only for tiles that have been built (scrolled near view).
   final _waiting = <Album>[];
   bool _drawing = false;
   double dpr = 1;
@@ -52,7 +50,8 @@ class Library extends PanelModel {
   void onOpen() {
     input.clear();
     _filter();
-    WidgetsBinding.instance.addPostFrameCallback((_) => focus.requestFocus());
+    // On touch screens the keyboard would cover the albums: the filter waits for a tap.
+    if (!Ui.touch) WidgetsBinding.instance.addPostFrameCallback((_) => focus.requestFocus());
     unawaited(scan());
   }
 
@@ -63,25 +62,39 @@ class Library extends PanelModel {
     app.rootFocus.requestFocus();
   }
 
+  @override
+  void dispose() {
+    for (final album in albums) {
+      album.cover?.dispose();
+    }
+    input.dispose();
+    focus.dispose();
+    scroll.dispose();
+    super.dispose();
+  }
+
   Future<void> scan() async {
     final token = ++_scanToken;
     if (!hasFolder) {
+      for (final album in albums) {
+        album.cover?.dispose();
+      }
       albums = [];
       _filter();
       return;
     }
     scanning = albums.isEmpty;
     notifyListeners();
+    await app.storageAccess();
     var tracks = <LibraryTrack>[];
     try {
       tracks = await files.scanLibrary();
-    } catch (_) {
-      // Shown as an empty library.
-    }
+    } catch (_) {}
     if (token != _scanToken) return;
     scanning = false;
 
     final old = {for (final album in albums) '${album.artist.toLowerCase()}\n${album.title.toLowerCase()}': album};
+    final reusedKeys = <String>{};
     final byKey = <String, Album>{};
     for (final track in tracks) {
       final artist = track.albumArtist.isNotEmpty ? track.albumArtist : (track.artist.isNotEmpty ? track.artist : 'unknown artist');
@@ -89,9 +102,9 @@ class Library extends PanelModel {
       final key = '${artist.toLowerCase()}\n${title.toLowerCase()}';
       final album = byKey.putIfAbsent(key, () {
         final kept = old[key];
-        // Keep a drawn cover across rescans.
         final fresh = Album(artist, title);
         if (kept != null) {
+          reusedKeys.add(key);
           fresh.cover = kept.cover;
           fresh.coverTheme = kept.coverTheme;
         }
@@ -99,12 +112,16 @@ class Library extends PanelModel {
       });
       album.tracks.add(track);
     }
+    // Dispose cover textures for albums that disappeared from disk.
+    old.forEach((key, album) {
+      if (!reusedKeys.contains(key)) album.cover?.dispose();
+    });
+
     albums = byKey.values.toList()
       ..sort((a, b) {
         final byArtist = a.artist.toLowerCase().compareTo(b.artist.toLowerCase());
         return byArtist != 0 ? byArtist : a.title.toLowerCase().compareTo(b.title.toLowerCase());
       });
-    // Tracks come in file order; tagged track numbers win where an album has them.
     for (final album in albums) {
       if (album.tracks.every((track) => track.no > 0)) album.tracks.sort((a, b) => a.no.compareTo(b.no));
     }
@@ -123,16 +140,14 @@ class Library extends PanelModel {
     notifyListeners();
   }
 
-  /// What the grid says instead of albums, or '' when there are albums to show.
   String get message {
-    if (!hasFolder) return 'No music folder is set. Press enter to choose the folder your music is in.';
+    if (!hasFolder) return 'No music folder is set. ${Ui.touch ? 'Tap folder…' : 'Press enter or click folder…'} to choose the folder your music is in.';
     if (scanning) return 'Reading the music folder…';
     if (albums.isEmpty) return 'No audio files were found in the music folder.';
     if (shown.isEmpty) return 'No artist or album matches that.';
     return '';
   }
 
-  /// A tile came into view: queue its cover.
   void want(Album album) {
     if (album.drawing || (album.cover != null && album.coverTheme == app.settings.theme) || _waiting.contains(album)) return;
     _waiting.add(album);
@@ -149,9 +164,7 @@ class Library extends PanelModel {
       try {
         final info = await files.readTrack(album.tracks.first.path);
         if (info.cover != null) source = await decodeImage(info.cover!.bytes);
-      } catch (_) {
-        // Unreadable file or image: the title stands in.
-      }
+      } catch (_) {}
       source ??= await titleImage(album.title);
       final theme = app.settings.theme;
       final still = await drawStill(source, theme, _tile, dpr);
@@ -172,7 +185,6 @@ class Library extends PanelModel {
     WidgetsBinding.instance.addPostFrameCallback((_) => revealKey(shown[index].key));
   }
 
-  /// The tile in the row above or below that sits closest to the selected one.
   int _vertical(int dir) {
     Offset? at(Album album) {
       final box = album.key.currentContext?.findRenderObject() as RenderBox?;
@@ -197,12 +209,8 @@ class Library extends PanelModel {
       }
     }
     if (best >= 0) return best;
-    // The next shelf is not built yet: go to the first album of the next artist.
     final artist = shown[selected].artist;
-    if (dir > 0) {
-      final next = shown.indexWhere((album) => album.artist != artist, selected);
-      return next;
-    }
+    if (dir > 0) return shown.indexWhere((album) => album.artist != artist, selected);
     var n = selected;
     while (n > 0 && shown[n].artist == artist) {
       n--;
@@ -227,13 +235,14 @@ class Library extends PanelModel {
     play(!shift);
   }
 
+  void chooseFolder() => unawaited(app.chooseMusicFolder().then((_) => isOpen ? scan() : null));
+
   @override
   bool handleKey(Keypress key) {
     switch (key.key) {
       case 'Escape':
         close();
       case 'ArrowLeft' || 'ArrowRight':
-        // With text in the filter the arrows belong to the caret.
         if (input.text.isNotEmpty) return false;
         select(selected + (key.key == 'ArrowRight' ? 1 : -1));
       case 'ArrowUp':
@@ -242,12 +251,11 @@ class Library extends PanelModel {
         select(_vertical(1));
       case 'Enter':
         if (!hasFolder) {
-          unawaited(app.chooseMusicFolder().then((_) => isOpen ? scan() : null));
+          chooseFolder();
         } else {
           play(!key.shift);
         }
       default:
-        // Everything else is typing in the filter.
         if (!focus.hasFocus) focus.requestFocus();
         return false;
     }
@@ -261,10 +269,11 @@ class LibraryBox extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final palette = Palette.of(context);
+    final c = palette.colors;
     library.dpr = MediaQuery.devicePixelRatioOf(context);
     final message = library.message;
 
-    // One list entry per artist: a section heading and a shelf of tiles.
     final shelves = <(String, List<int>)>[];
     for (var n = 0; n < library.shown.length; n++) {
       final artist = library.shown[n].artist;
@@ -276,7 +285,13 @@ class LibraryBox extends StatelessWidget {
       SearchRow(
         prompt: '/',
         focusNode: library.focus,
-        field: MonoField(controller: library.input, focusNode: library.focus, placeholder: 'type to filter by artist or album', onChanged: (_) => library.filterChanged()),
+        field: MonoField(
+          controller: library.input,
+          focusNode: library.focus,
+          placeholder: 'type to filter by artist or album',
+          onChanged: (_) => library.filterChanged(),
+          onSubmitted: (_) => library.play(true),
+        ),
       ),
       Expanded(
         child: message.isNotEmpty
@@ -284,7 +299,13 @@ class LibraryBox extends StatelessWidget {
                 alignment: Alignment.topLeft,
                 child: Padding(
                   padding: EdgeInsets.symmetric(vertical: 9, horizontal: 2 * Ui.ch),
-                  child: ConstrainedBox(constraints: BoxConstraints(maxWidth: 60 * Ui.ch), child: Txt(message, color: Ui.dim, ellipsis: false)),
+                  child: Column(crossAxisAlignment: CrossAxisAlignment.start, mainAxisSize: MainAxisSize.min, children: [
+                    ConstrainedBox(constraints: BoxConstraints(maxWidth: 60 * Ui.ch), child: Txt(message, color: c.dim, ellipsis: false)),
+                    if (!library.hasFolder) ...[
+                      const SizedBox(height: 12),
+                      ActionButton('choose music folder', primary: true, onTap: library.chooseFolder),
+                    ],
+                  ]),
                 ),
               )
             : ListView.builder(
@@ -312,10 +333,15 @@ class LibraryBox extends StatelessWidget {
         Container(
           width: double.infinity,
           padding: EdgeInsets.fromLTRB(2 * Ui.ch, 6, 2 * Ui.ch, 6),
-          decoration: const BoxDecoration(border: Border(top: BorderSide(color: Ui.rule))),
-          child: Txt(library.status, color: Palette.of(context).accent),
+          decoration: BoxDecoration(border: Border(top: BorderSide(color: c.rule))),
+          child: Txt(library.status, color: palette.accent),
         ),
-      const Hints([('←→↑↓', 'move'), ('enter', 'play album'), ('shift enter', 'add to queue'), ('esc', 'close')]),
+      ActionBar([
+        ActionButton('play album', keyName: 'enter', primary: true, enabled: library.shown.isNotEmpty, onTap: () => library.play(true)),
+        ActionButton('add to queue', keyName: 'shift+enter', enabled: library.shown.isNotEmpty, onTap: () => library.play(false)),
+        ActionButton('folder…', onTap: library.chooseFolder),
+        ActionButton('close', keyName: 'esc', onTap: library.close),
+      ]),
     ]);
   }
 }
@@ -338,6 +364,7 @@ class _TileState extends State<_Tile> {
     final album = library.shown[widget.index];
     library.want(album);
     final palette = Palette.of(context);
+    final c = palette.colors;
     final selected = widget.index == library.selected;
     return MouseRegion(
       cursor: SystemMouseCursors.click,
@@ -345,21 +372,23 @@ class _TileState extends State<_Tile> {
       onExit: (_) => setState(() => _hovered = false),
       child: GestureDetector(
         onTap: () => library.tap(widget.index, Keypress.shiftHeld),
+        // On touch screens a long press selects, for "add to queue".
+        onLongPress: Ui.touch ? () => library.select(widget.index) : null,
         child: Container(
           width: _tile + 2 * Ui.ch,
           padding: EdgeInsets.fromLTRB(Ui.ch, 6, Ui.ch, 3),
-          color: selected ? palette.tint : (_hovered ? Ui.hover : null),
+          color: selected ? palette.tint : (_hovered ? c.hover : null),
           foregroundDecoration: selected ? BoxDecoration(border: Border.all(color: palette.accent)) : null,
           child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
             Container(
               width: _tile,
               height: _tile,
               margin: const EdgeInsets.only(bottom: 3),
-              color: Ui.hover,
+              color: c.hover,
               child: album.cover == null ? null : RawImage(image: album.cover, width: _tile, height: _tile, fit: BoxFit.fill),
             ),
-            Txt(album.title, color: selected ? Ui.bright : Ui.fg),
-            Txt(plural(album.tracks.length, 'track'), color: Ui.dim),
+            Txt(album.title, color: selected ? c.bright : c.fg),
+            Txt(plural(album.tracks.length, 'track'), color: c.dim),
           ]),
         ),
       ),

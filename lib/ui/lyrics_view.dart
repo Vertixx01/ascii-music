@@ -32,11 +32,7 @@ class LyricsStyle {
   final double bgFontPx;
   final double bgLineH;
   final double linePad;
-
-  /// Left, top, right, bottom as fractions of the window height for top and bottom.
   final EdgeInsets Function(Size window) padding;
-
-  /// Fade the top and bottom edges out.
   final bool mask;
 
   static final normal = LyricsStyle(
@@ -73,14 +69,12 @@ class _Item {
   _Item(this.time, this.end, this.line);
   final double time;
   final double end;
-
-  /// Null for an interlude.
   final LyricLine? line;
   final key = GlobalKey();
 }
 
-/// The full lyrics view: every line in a scrolling column, the current one lit and filled in word
-/// by word as it is sung.
+/// The full lyrics view: every line in a virtualized scrolling list, the current one lit and
+/// filled in word by word as it is sung.
 class LyricsView extends StatefulWidget {
   const LyricsView({
     super.key,
@@ -91,20 +85,16 @@ class LyricsView extends StatefulWidget {
     required this.kick,
     required this.onSeek,
     required this.style,
+    this.playing,
   });
 
   final Lyrics lyrics;
-
-  /// Changes whenever [lyrics] is replaced.
   final int version;
   final String emptyMessage;
-
-  /// Playback position in seconds, with the lyric offset applied.
   final double Function() time;
-
-  /// 0..1 beat envelope, for the glow on the current line.
   final double Function() kick;
   final void Function(double seconds) onSeek;
+  final bool Function()? playing;
   final LyricsStyle style;
 
   @override
@@ -117,6 +107,7 @@ class _LyricsViewState extends State<LyricsView> with SingleTickerProviderStateM
   List<_Item> _items = [];
   int _active = -2;
   DateTime _lastUserScroll = DateTime.fromMillisecondsSinceEpoch(0);
+  double _lastTime = -1;
 
   /// The time and kick of the current frame, for the few lines that change every frame.
   final _frame = ValueNotifier<(double, double)>((0, 0));
@@ -148,6 +139,7 @@ class _LyricsViewState extends State<LyricsView> with SingleTickerProviderStateM
   void _build() {
     _items = [];
     _active = -2;
+    _lastTime = -1;
     if (!widget.lyrics.synced) {
       _items = [for (final line in widget.lyrics.lines) _Item(line.time, line.end, line)];
       return;
@@ -163,8 +155,12 @@ class _LyricsViewState extends State<LyricsView> with SingleTickerProviderStateM
   void _tick(Duration _) {
     if (!widget.lyrics.synced) return;
     final time = widget.time();
-    _frame.value = (time, widget.kick());
+    final kick = widget.kick();
+    final isPlaying = widget.playing?.call() ?? true;
     final index = lineAt(_items, (item) => item.time, time);
+    if (!isPlaying && time == _lastTime && index == _active && kick < 0.01) return;
+    _lastTime = time;
+    _frame.value = (time, kick);
     if (index == _active) return;
     setState(() => _active = index);
     if (DateTime.now().difference(_lastUserScroll) > _handsOff) {
@@ -175,7 +171,14 @@ class _LyricsViewState extends State<LyricsView> with SingleTickerProviderStateM
   void _scrollTo(int index) {
     if (index >= _items.length || !_scroll.hasClients) return;
     final object = _items[index].key.currentContext?.findRenderObject();
-    if (object == null) return;
+    if (object == null) {
+      final position = _scroll.position;
+      if (position.maxScrollExtent > 0 && _items.isNotEmpty) {
+        final approx = (index / _items.length) * position.maxScrollExtent;
+        _scroll.animateTo(approx.clamp(position.minScrollExtent, position.maxScrollExtent), duration: const Duration(milliseconds: 300), curve: Curves.easeOut);
+      }
+      return;
+    }
     final viewport = RenderAbstractViewport.maybeOf(object);
     if (viewport == null) return;
     final top = viewport.getOffsetToReveal(object, 0).offset;
@@ -186,39 +189,51 @@ class _LyricsViewState extends State<LyricsView> with SingleTickerProviderStateM
 
   @override
   Widget build(BuildContext context) {
+    final c = Palette.of(context).colors;
     final style = widget.style;
     final window = MediaQuery.sizeOf(context);
     final kind = widget.lyrics.kind;
-    Widget content;
-    EdgeInsets padding;
+    Widget list;
+
     if (kind == LyricKind.none) {
-      padding = style.padding(window);
-      content = Align(
-        alignment: Alignment.topLeft,
-        child: ConstrainedBox(
-          constraints: BoxConstraints(maxWidth: 52 * Ui.ch),
-          child: Text(widget.emptyMessage, style: Ui.text(color: Ui.dim)),
+      list = SingleChildScrollView(
+        controller: _scroll,
+        padding: style.padding(window),
+        child: Align(
+          alignment: Alignment.topLeft,
+          child: ConstrainedBox(
+            constraints: BoxConstraints(maxWidth: 52 * Ui.ch),
+            child: Text(widget.emptyMessage, style: Ui.text(color: c.dim)),
+          ),
         ),
       );
     } else if (kind == LyricKind.static) {
       final base = style.padding(window);
-      padding = EdgeInsets.fromLTRB(base.left, 54, base.right, 40);
-      content = Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-        for (final item in _items)
-          Text(
-            item.line!.text.isEmpty ? ' ' : item.line!.text,
-            textAlign: item.line!.right ? TextAlign.right : TextAlign.left,
-            style: Ui.text(color: Ui.fg, size: 14, height: 22),
-          ),
-      ]);
+      final padding = EdgeInsets.fromLTRB(base.left, 54, base.right, 40);
+      list = ListView.builder(
+        controller: _scroll,
+        padding: padding,
+        itemCount: _items.length,
+        itemBuilder: (context, n) {
+          final line = _items[n].line!;
+          return Text(
+            line.text.isEmpty ? ' ' : line.text,
+            textAlign: line.right ? TextAlign.right : TextAlign.left,
+            style: Ui.text(color: c.fg, size: 14, height: 22),
+          );
+        },
+      );
     } else {
-      padding = style.padding(window);
-      content = Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-        for (var n = 0; n < _items.length; n++) _line(n),
-      ]);
+      list = ListView.builder(
+        controller: _scroll,
+        padding: style.padding(window),
+        cacheExtent: 300,
+        itemCount: _items.length,
+        itemBuilder: (context, n) => _line(context, n),
+      );
     }
 
-    Widget list = NotificationListener<ScrollStartNotification>(
+    list = NotificationListener<ScrollStartNotification>(
       onNotification: (notification) {
         if (notification.dragDetails != null) _lastUserScroll = DateTime.now();
         return false;
@@ -226,10 +241,7 @@ class _LyricsViewState extends State<LyricsView> with SingleTickerProviderStateM
       child: Listener(
         onPointerSignal: (_) => _lastUserScroll = DateTime.now(),
         onPointerDown: (_) => _lastUserScroll = DateTime.now(),
-        child: ScrollConfiguration(
-          behavior: const _NoScrollbar(),
-          child: SingleChildScrollView(controller: _scroll, padding: padding, child: content),
-        ),
+        child: ScrollConfiguration(behavior: const _NoScrollbar(), child: list),
       ),
     );
     if (style.mask) {
@@ -247,7 +259,9 @@ class _LyricsViewState extends State<LyricsView> with SingleTickerProviderStateM
     return list;
   }
 
-  Widget _line(int n) {
+  Widget _line(BuildContext context, int n) {
+    final c = Palette.of(context).colors;
+    final palette = Palette.of(context);
     final item = _items[n];
     final style = widget.style;
     final line = item.line;
@@ -262,7 +276,7 @@ class _LyricsViewState extends State<LyricsView> with SingleTickerProviderStateM
           builder: (context, frame, _) {
             final filled = (math.min(1.0, (frame.$1 - item.time) / (item.end - item.time)) * _interludeCells).round().clamp(0, _interludeCells);
             final text = '[${'=' * filled}${filled < _interludeCells ? '>' : ''}${' ' * math.max(0, _interludeCells - filled - 1)}]';
-            return Text(text, softWrap: false, style: Ui.text(color: Palette.of(context).accent, size: style.fontPx, height: style.lineH));
+            return Text(text, softWrap: false, style: Ui.text(color: palette.accent, size: style.fontPx, height: style.lineH));
           },
         ),
       );
@@ -278,22 +292,23 @@ class _LyricsViewState extends State<LyricsView> with SingleTickerProviderStateM
       opacity: active ? 1 : math.max(0.22, 0.62 - 0.1 * distance),
       builder: (hovered) {
         if (!near) {
-          final color = n < _active ? Ui.fg : (hovered ? Ui.fg : Ui.dim);
+          final color = n < _active ? c.fg : (hovered ? c.fg : c.dim);
           return Text(line.text, textAlign: line.right ? TextAlign.right : TextAlign.left, style: Ui.text(color: color, size: fontPx, height: lineH));
         }
         return ValueListenableBuilder(
           valueListenable: _frame,
-          builder: (context, frame, _) => _words(line, frame.$1, active ? frame.$2 : null, n < _active, hovered, fontPx, lineH),
+          builder: (context, frame, _) => _words(context, line, frame.$1, active ? frame.$2 : null, n < _active, hovered, fontPx, lineH),
         );
       },
     );
   }
 
-  /// A line near the current one, word by word. [kick] is null unless this is the current line.
-  Widget _words(LyricLine line, double time, double? kick, bool past, bool hovered, double fontPx, double lineH) {
-    final accent = Palette.of(context).accent;
+  Widget _words(BuildContext context, LyricLine line, double time, double? kick, bool past, bool hovered, double fontPx, double lineH) {
+    final palette = Palette.of(context);
+    final c = palette.colors;
+    final accent = palette.accent;
     final active = kick != null;
-    final base = active ? Ui.dim : (past || hovered ? Ui.fg : Ui.dim);
+    final base = active ? c.dim : (past || hovered ? c.fg : c.dim);
     final shadows = active ? [Shadow(color: accent.withValues(alpha: 0.7), blurRadius: 4 + 14 * kick)] : null;
     TextStyle styled(Color color) => Ui.text(color: color, size: fontPx, height: lineH).copyWith(shadows: shadows);
     final spans = <TextSpan>[];
@@ -301,13 +316,12 @@ class _LyricsViewState extends State<LyricsView> with SingleTickerProviderStateM
       if (!active || time < word.time) {
         spans.add(TextSpan(text: word.text, style: styled(base)));
       } else if (time >= word.end) {
-        spans.add(TextSpan(text: word.text, style: styled(Ui.bright)));
+        spans.add(TextSpan(text: word.text, style: styled(c.bright)));
       } else {
-        // Fill one character at a time, like a terminal printing the word.
         final steps = math.max(1, word.text.trimRight().length);
         final sung = (((time - word.time) / math.max(0.01, word.end - word.time)) * steps).ceil().clamp(0, word.text.length);
         spans.add(TextSpan(text: word.text.substring(0, sung), style: styled(accent)));
-        spans.add(TextSpan(text: word.text.substring(sung), style: styled(Ui.dim)));
+        spans.add(TextSpan(text: word.text.substring(sung), style: styled(c.dim)));
       }
     }
     return Text.rich(TextSpan(children: spans), textAlign: line.right ? TextAlign.right : TextAlign.left);

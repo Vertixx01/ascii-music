@@ -18,6 +18,10 @@ class TrackInfo {
   double duration = 0;
   Cover? cover;
 
+  /// ReplayGain from the tags, in dB; null when untagged.
+  double? trackGain;
+  double? albumGain;
+
   /// Lyrics from a sidecar .lrc file or embedded tags: LRC when timed, otherwise plain text.
   String? lrc;
 

@@ -1,0 +1,21 @@
+{
+  "schema": 1,
+  "id": "spotify-library",
+  "name": "Spotify Library",
+  "author": "ascii-music",
+  "version": "1.0.0",
+  "description": "Sign into your own Spotify account in an in-app browser to view and download your private & public playlists and Liked Songs—no developer keys needed.",
+  "kind": "spotify",
+  "capabilities": [
+    "spotify-webview-auth",
+    "spotify-playlists"
+  ],
+  "permissions": [
+    "accounts.spotify.com",
+    "open.spotify.com",
+    "api.spotify.com",
+    "api-partner.spotify.com"
+  ],
+  "loginUrl": "https://accounts.spotify.com/en/login?continue=https%3A%2F%2Fopen.spotify.com%2F",
+  "homeUrl": "https://open.spotify.com/"
+}

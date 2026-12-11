@@ -1,0 +1,23 @@
+{
+  "schema": 1,
+  "id": "lantern",
+  "name": "Lantern",
+  "author": "ascii-music",
+  "version": "1.0.0",
+  "description": "Warm paper and lamplight. The art keeps the cover's colours, drawn with a short, chunky ramp.",
+  "colors": {
+    "bg": "#120d08",
+    "fg": "#e8d8c0",
+    "bright": "#fff4e0",
+    "dim": "#a08a70",
+    "rule": "#3a2c1e",
+    "hover": "#20170e",
+    "accent": "#ffa24a",
+    "heart": "#ff6b5a"
+  },
+  "art": {
+    "tint": "cover",
+    "ramp": " .:-+*#%@"
+  },
+  "borders": "rounded"
+}

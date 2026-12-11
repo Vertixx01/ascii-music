@@ -6,7 +6,9 @@ import 'dart:ui' as ui;
 import 'package:flutter/foundation.dart';
 import 'package:flutter/rendering.dart';
 
+import '../audio/tempo.dart';
 import '../core/settings.dart';
+import '../core/theme_pack.dart';
 import 'glyphs.dart';
 
 const _bands = 24;
@@ -19,6 +21,16 @@ const _maxSparks = 160;
 const _sparkSeconds = 0.28;
 const _glowSize = 48;
 const background = Color(0xff07070c);
+
+/// Braille dot bits for the 2×4 samples of a cell, in sample order (row by row, left then right).
+const _dotBits = [0x01, 0x08, 0x02, 0x10, 0x04, 0x20, 0x40, 0x80];
+
+/// The moods `auto` sorts the music into, and the modes it picks for each.
+const _autoModes = {
+  'quiet': ['drift'],
+  'steady': ['radial', 'ripple'],
+  'busy': ['matrix', 'shock'],
+};
 
 class _Bucket {
   _Bucket(this.color, this.cells);
@@ -44,7 +56,14 @@ class AsciiView extends ChangeNotifier {
   bool _contain = false;
 
   String _visual = 'radial';
+
+  /// The mode being drawn: the same as [_visual], except under `auto`.
+  String _mode = 'radial';
+  bool _braille = false;
   String _theme = 'cover';
+
+  /// Atlas index of each step of the theme's ramp, dark to bright.
+  List<int> _glyphs = glyphIndices(ramp);
   double _fontPx = 9;
   double _gain = 1;
   double _glow = 0;
@@ -79,10 +98,41 @@ class AsciiView extends ChangeNotifier {
   // Beat tracking.
   double _bassAverage = 0;
   double _beatCooldown = 0;
+  final _tempo = TempoTracker();
+
+  // Onsets: jumps in the unclipped bass level, against the spread of recent jumps.
+  final _flux = Float32List(90);
+  int _fluxAt = 0;
+  double _lastBassDb = -100;
+  final _bassPower = Float64List(3);
+  int _bassPowerAt = 0;
+  double _stepPower = 0;
+  double _stepTime = 0;
+  double _sinceOnset = 9;
+  final List<double> _beatTimes = [];
+
+  /// Loudness smoothed over about 1.5 s, for `drift`.
+  double _calm = 0;
+  double _wavePhase = 0;
+  double _ripplePhase = 0;
+
+  // `auto`: loudness over a few seconds, how long the current pick has held, and how long a
+  // different mood has been asked for.
+  double _autoLevel = 0;
+  double _autoHeld = 0;
+  double _autoWanted = 0;
+  int _autoTurn = 0;
 
   // Per-effect state.
   double _scan = 0;
   Float32List _rainHead = Float32List(0);
+  Float32List _matrixHead = Float32List(0);
+  Float32List _matrixSpeed = Float32List(0);
+  double _matrixPush = 0;
+  Uint8List _glyphSeed = Uint8List(0);
+
+  /// Braille: eight luminance samples per cell, 0..255.
+  Uint8List _sub = Uint8List(0);
   Float32List _rowOffset = Float32List(0);
   Int8List _rowShift = Int8List(0);
   double _glitchLeft = 0;
@@ -101,6 +151,15 @@ class AsciiView extends ChangeNotifier {
 
   bool get transparent => _clear;
 
+  /// The mode being drawn now (under `auto`, the one it picked).
+  String get activeVisual => _mode;
+
+  /// What to call the mode on screen: "auto: drift" while auto is choosing.
+  String get modeLabel => _visual == 'auto' ? 'auto: $_mode' : _visual;
+
+  /// Estimated tempo of what is playing, 0 when unknown.
+  int get bpm => _tempo.bpm;
+
   /// [contain] letterboxes the whole image instead of cropping it to fill the view.
   /// The view owns [source] from here on and releases it when the next image replaces it.
   void setImage(ui.Image? source, {bool contain = false}) {
@@ -109,12 +168,24 @@ class AsciiView extends ChangeNotifier {
     _source = source;
     _contain = contain;
     _reveal = 0;
+    _tempo.reset();
+    _beatTimes.clear();
+    // A new track: auto's first pick is a guess, so let it change after a few seconds.
+    _autoHeld = _firstHold;
     _rebuild();
   }
 
   void setVisual(String visual) {
     if (visual == _visual) return;
     _visual = visual;
+    _autoHeld = _firstHold;
+    _autoWanted = 0;
+    _enter(visual == 'auto' ? _autoPick() : visual);
+  }
+
+  /// Switches the drawn mode and clears what the last one left behind.
+  void _enter(String mode) {
+    _mode = mode;
     _jitter.fillRange(0, _jitter.length, 0);
     _rowShift.fillRange(0, _rowShift.length, 0);
     _rings.clear();
@@ -123,8 +194,10 @@ class AsciiView extends ChangeNotifier {
   }
 
   void setTheme(String theme) {
-    if (theme == _theme) return;
+    final glyphs = glyphIndices(ThemeRegistry.byId(theme).artRamp);
+    if (theme == _theme && _sameList(glyphs, _glyphs)) return;
     _theme = theme;
+    _glyphs = glyphs;
     _rebuild();
   }
 
@@ -133,6 +206,14 @@ class AsciiView extends ChangeNotifier {
     if (next == _fontPx) return;
     _fontPx = next;
     _layout();
+  }
+
+  /// `letters` or `braille`.
+  void setGlyphSet(String set) {
+    final braille = set == 'braille';
+    if (braille == _braille) return;
+    _braille = braille;
+    if (_size != Size.zero) _layout();
   }
 
   void setIntensity(String intensity) => _gain = intensities[intensity] ?? 1;
@@ -166,11 +247,11 @@ class AsciiView extends ChangeNotifier {
     cellH = _fontPx * lineHeight;
     cols = math.max(1, (_size.width / cellW).ceil());
     rows = math.max(1, (_size.height / cellH).ceil());
-    if (rebuildAtlas || _atlas == null || _atlas!.fontPx != _fontPx || _atlas!.dpr != _dpr) {
+    if (rebuildAtlas || _atlas == null || _atlas!.fontPx != _fontPx || _atlas!.dpr != _dpr || _atlas!.braille != _braille) {
       final token = ++_atlasToken;
       final fontPx = _fontPx;
       final dpr = _dpr;
-      unawaited(GlyphAtlas.build(fontPx, dpr).then((atlas) {
+      unawaited(GlyphAtlas.build(fontPx, dpr, braille: _braille).then((atlas) {
         if (token != _atlasToken) {
           atlas.dispose();
           return;
@@ -197,6 +278,10 @@ class AsciiView extends ChangeNotifier {
     _rowOffset = Float32List(rows);
     _rowShift = Int8List(rows);
     _rainHead = Float32List.fromList(List.generate(cols, (_) => _random.nextDouble()));
+    _matrixHead = Float32List.fromList(List.generate(cols, (_) => _random.nextDouble()));
+    _matrixSpeed = Float32List.fromList(List.generate(cols, (_) => 0.6 + 0.8 * _random.nextDouble()));
+    _glyphSeed = Uint8List.fromList(List.generate(count, (_) => _random.nextInt(256)));
+    _sub = Uint8List(_braille ? count * 8 : 0);
     _ensureCapacity(count);
     final token = ++_sampleToken;
     final source = _source;
@@ -268,7 +353,40 @@ class AsciiView extends ChangeNotifier {
     // Stretch contrast so the darkest part of the cover falls away to black,
     // unless the cover is nearly flat (stretching would only amplify noise).
     final stretch = hi - lo > 0.15;
-    final tint = themes[_theme];
+    final tint = ThemeRegistry.byId(_theme).tint;
+
+    // Braille: the same picture at 2×4 samples per cell, on the same contrast stretch.
+    if (_braille && _sub.length == count * 8) {
+      final subRecorder = ui.PictureRecorder();
+      Canvas(subRecorder)
+        ..drawRect(Rect.fromLTWH(0, 0, cols * 2.0, rows * 4.0), Paint()..color = const Color(0xff000000))
+        ..drawImageRect(
+          source,
+          Rect.fromLTWH(sx, sy, sw, sh),
+          Rect.fromLTWH((cols - dw), (rows - dh) * 2, dw * 2, dh * 4),
+          Paint()..filterQuality = FilterQuality.high,
+        );
+      final subPicture = subRecorder.endRecording();
+      final subImage = await subPicture.toImage(cols * 2, rows * 4);
+      subPicture.dispose();
+      final subData = await subImage.toByteData(format: ui.ImageByteFormat.rawRgba);
+      subImage.dispose();
+      if (token != _sampleToken || subData == null) {
+        sampled.dispose();
+        return;
+      }
+      final spx = subData.buffer.asUint8List();
+      final sub = _sub;
+      final w = cols * 2;
+      for (var y = 0; y < rows * 4; y++) {
+        for (var x = 0; x < w; x++) {
+          final o = (y * w + x) * 4;
+          var l = (0.2126 * spx[o] + 0.7152 * spx[o + 1] + 0.0722 * spx[o + 2]) / 255;
+          if (stretch) l = ((l - lo) / (hi - lo)).clamp(0.0, 1.0);
+          sub[((y >> 2) * cols + (x >> 1)) * 8 + (y & 3) * 2 + (x & 1)] = (l * 255).round();
+        }
+      }
+    }
 
     final groups = <int, List<int>>{};
     for (var y = 0; y < rows; y++) {
@@ -349,12 +467,16 @@ class AsciiView extends ChangeNotifier {
 
   /// A beat: kick the zoom, launch a shock ring, shuffle the glitch rows.
   void _beat() {
-    kick = 1;
-    if (_visual == 'shock') {
+    _tempo.beat(_time);
+    _beatTimes.add(_time);
+    // Drift ignores beats on purpose: it is for music that shouldn't be shaken.
+    if (_mode != 'drift') kick = 1;
+    if (_mode == 'matrix') _matrixPush = math.max(_matrixPush, 0.5 + bass * 1.8 * _gain);
+    if (_mode == 'shock') {
       if (_rings.length >= _maxRings) _rings.removeAt(0);
       _rings.add(0);
     }
-    if (_visual == 'glitch') {
+    if (_mode == 'glitch') {
       _glitchLeft = 0.14;
       final reach = math.max(2, (7 * _gain).round());
       for (var y = 0; y < _rowShift.length; y++) {
@@ -364,9 +486,48 @@ class AsciiView extends ChangeNotifier {
   }
 
   /// Reads the spectrum into smoothed bands and advances every effect's clock.
-  void _advance(Uint8List? freq, double dt) {
+  /// A beat, found as the bass level jumping clearly more than it has lately been jumping.
+  bool _onset(double rawDb, double dt) {
+    // Frames come at whatever rate the display runs (60, 144, 240 Hz…). Collect the bass power
+    // into fixed 1/60 s steps so a beat's rise looks the same on every screen.
+    _stepPower += math.pow(10, math.max(-100, rawDb) / 10).toDouble() * dt;
+    _stepTime += dt;
+    _sinceOnset += dt;
+    if (_stepTime < 1 / 60) return false;
+    final stepPower = _stepPower / _stepTime;
+    _stepPower = 0;
+    _stepTime = 0;
+
+    // One window is shorter than a bass wave, so its level swings with the wave's phase:
+    // average the last few steps (about 50 ms) first.
+    _bassPower[_bassPowerAt] = stepPower;
+    _bassPowerAt = (_bassPowerAt + 1) % _bassPower.length;
+    var power = 0.0;
+    for (final v in _bassPower) {
+      power += v;
+    }
+    final db = 10 * math.log(math.max(1e-10, power / _bassPower.length)) / math.ln10;
+    final flux = math.max(0.0, db - _lastBassDb);
+    _lastBassDb = db;
+    var sum = 0.0, squares = 0.0;
+    for (final v in _flux) {
+      sum += v;
+      squares += v * v;
+    }
+    final mean = sum / _flux.length;
+    final spread = math.sqrt(math.max(0, squares / _flux.length - mean * mean));
+    _flux[_fluxAt] = flux;
+    _fluxAt = (_fluxAt + 1) % _flux.length;
+    if (flux > mean + 1.5 * spread && flux > 2.5 && _sinceOnset > 0.25) {
+      _sinceOnset = 0;
+      return true;
+    }
+    return false;
+  }
+
+  void _advance(Uint8List? freq, double dt, double? bassDb) {
     final energy = _energy;
-    final reactive = _visual != 'static';
+    final reactive = _mode != 'static';
     var total = 0.0;
     for (var b = 0; b < _bands; b++) {
       var target = 0.0;
@@ -394,14 +555,46 @@ class AsciiView extends ChangeNotifier {
     _bassAverage += (bass - _bassAverage) * (1 - math.exp(-dt * 2.5));
     _beatCooldown -= dt;
     kick *= math.exp(-dt * 6);
-    if (reactive && _beatCooldown <= 0 && bass > 0.2 && bass > _bassAverage * 1.25 + 0.04) {
+    var beatNow = false;
+    // With the unclipped bass level, beats come from its jumps; without it, from the byte levels.
+    final hit = freq != null && bassDb != null ? _onset(bassDb, dt) : bass > 0.2 && bass > _bassAverage * 1.25 + 0.04;
+    if (reactive && _beatCooldown <= 0 && hit) {
       _beatCooldown = 0.2;
+      beatNow = true;
       _beat();
     }
+    while (_beatTimes.isNotEmpty && _time - _beatTimes.first > 8) {
+      _beatTimes.removeAt(0);
+    }
+    _calm += (level - _calm) * (1 - math.exp(-dt / 1.5));
+    _autoLevel += (level - _autoLevel) * (1 - math.exp(-dt / 3));
+    if (_visual == 'auto' && freq != null) _autoStep(dt, beatNow);
+
+    // With a tempo, wave sways once every four beats and ripple sends a ring every two.
+    final beatHz = _tempo.bpm / 60;
+    _wavePhase += dt * (beatHz > 0 ? math.pi / 2 * beatHz : 2.6);
+    _ripplePhase += dt * (beatHz > 0 ? math.pi * beatHz : 5);
 
     // The scanline and the rain fall faster when the music is louder.
     _scan = (_scan + dt * (0.12 + level * 1.1)) % 1;
-    if (_visual == 'rain') {
+    if (_mode == 'matrix') {
+      // Every column falls at its own speed; each bass hit throws them all forward.
+      _matrixPush *= math.exp(-dt * 4);
+      final head = _matrixHead, speed = _matrixSpeed;
+      final pace = 0.1 + level * 0.45 + _matrixPush * 1.3;
+      for (var x = 0; x < head.length; x++) {
+        head[x] = (head[x] + dt * speed[x] * pace) % 1;
+      }
+      // Trail characters keep changing, a few percent of them each frame.
+      final seeds = _glyphSeed;
+      if (seeds.isNotEmpty) {
+        final changes = (seeds.length * dt * 2.5).floor() + 1;
+        for (var n = 0; n < changes; n++) {
+          seeds[_random.nextInt(seeds.length)] = _random.nextInt(256);
+        }
+      }
+    }
+    if (_mode == 'rain') {
       final head = _rainHead;
       for (var x = 0; x < head.length; x++) {
         final e = energy[math.min(_bands - 1, (x / head.length * _bands).floor())];
@@ -419,10 +612,10 @@ class AsciiView extends ChangeNotifier {
 
     // Row offsets: a travelling sine for `wave`, the shuffled rows for `glitch`.
     final offset = _rowOffset;
-    if (_visual == 'wave') {
+    if (_mode == 'wave') {
       final reach = (bass * 3.2 + level * 2) * cellW;
       for (var y = 0; y < offset.length; y++) {
-        offset[y] = math.sin(y * 0.28 + _time * 2.6) * reach;
+        offset[y] = math.sin(y * 0.28 + _wavePhase) * reach;
       }
     } else {
       for (var y = 0; y < offset.length; y++) {
@@ -439,7 +632,7 @@ class AsciiView extends ChangeNotifier {
       _sparkLife[alive++] = life;
     }
     _sparks = alive;
-    if (reactive && _buckets.isNotEmpty) {
+    if (reactive && _mode != 'drift' && _buckets.isNotEmpty) {
       final treble = (energy[_bands - 1] + energy[_bands - 3] + energy[_bands - 5]) / 3;
       final spawn = math.min(_maxSparks - _sparks, (treble * treble * 7 * _gain + _random.nextDouble()).floor());
       for (var n = 0; n < spawn && treble > 0.18; n++) {
@@ -452,16 +645,49 @@ class AsciiView extends ChangeNotifier {
     // Flicker: re-roll the character offset of a few random cells, more when it's loud.
     final count = _lum.length;
     if (count > 0) {
-      final rolls = (level * count * 0.04).floor();
+      // Drift barely changes its letters.
+      final rolls = (level * count * (_mode == 'drift' ? 0.003 : 0.04)).floor();
       for (var n = 0; n < rolls; n++) {
         _jitter[_random.nextInt(count)] = _random.nextInt(9) - 4;
       }
     }
   }
 
+  /// The mood of the last few seconds: few beats or little sound is quiet, many beats is busy.
+  String _mood() {
+    final rate = _beatTimes.length / 8;
+    if (_autoLevel < 0.1 || rate < 0.35) return 'quiet';
+    if (rate > 1.5 && _autoLevel > 0.22) return 'busy';
+    return 'steady';
+  }
+
+  String _autoPick() {
+    final choices = _autoModes[_mood()]!;
+    return choices[_autoTurn % choices.length];
+  }
+
+  /// Under `auto`, moves to another mode when the music has changed mood for a while. A pick
+  /// holds at least 16 s, and the change lands on a beat (or anywhere, going quiet).
+  /// How long auto's pick has already "held" when it starts: 16 s minus about 4.
+  static const _firstHold = 12.0;
+
+  void _autoStep(double dt, bool beatNow) {
+    _autoHeld += dt;
+    final mood = _mood();
+    final current = _autoModes[mood]!.contains(_mode);
+    _autoWanted = current ? 0 : _autoWanted + dt;
+    if (_autoHeld < 16 || _autoWanted < 3) return;
+    if (!beatNow && mood != 'quiet') return;
+    _autoTurn++;
+    _autoHeld = 0;
+    _autoWanted = 0;
+    _enter(_autoPick());
+  }
+
   /// Advances one frame. [freq] is the byte spectrum, or null when nothing is playing.
-  void render(Uint8List? freq, double dt) {
-    _advance(freq, dt);
+  /// [bassDb], when given, is the unclipped bass level that beats are found from.
+  void render(Uint8List? freq, double dt, {double? bassDb}) {
+    _advance(freq, dt, bassDb);
 
     final revealing = _reveal < 1;
     if (revealing) _reveal = math.min(1, _reveal + dt / _revealSeconds);
@@ -470,7 +696,7 @@ class AsciiView extends ChangeNotifier {
     _dirty = false;
 
     final atlas = _atlas;
-    if (atlas == null || atlas.fontPx != _fontPx) {
+    if (atlas == null || atlas.fontPx != _fontPx || atlas.braille != _braille) {
       _spriteCount = 0;
       notifyListeners();
       return;
@@ -479,10 +705,17 @@ class AsciiView extends ChangeNotifier {
     final energy = _energy;
     final lum = _lum, dist = _dist, phase = _phase, jitter = _jitter;
     final rowOffset = _rowOffset, rainHead = _rainHead, rings = _rings;
+    final matrixHead = _matrixHead, glyphSeed = _glyphSeed, sub = _sub;
+    final braille = _braille && sub.length == lum.length * 8;
+    final brailleBase = atlas.brailleBase;
+    final matrix = _mode == 'matrix';
+    final calm = math.min(1.0, _calm * 2.5);
+    final sweepAt = (_time / 12) % 1;
     final transforms = _transforms, rects = _rects, colors = _colors;
     final scale = 1 / atlas.dpr;
     final inset = atlas.inset;
-    const last = ramp.length - 1;
+    final glyphs = _glyphs;
+    final last = glyphs.length - 1;
     final lift = 0.12 * kick;
     final count = cols * rows;
     var n = 0;
@@ -497,7 +730,8 @@ class AsciiView extends ChangeNotifier {
 
         var v = lum[i];
         var alpha = 0.85;
-        switch (_visual) {
+        var head = false;
+        switch (_mode) {
           case 'radial':
             // Rings: each cell follows the band for its distance from the centre.
             final e = energy[math.min(_bands - 1, (dist[i] * _bands).floor())];
@@ -527,6 +761,22 @@ class AsciiView extends ChangeNotifier {
             final trail = math.max(0.0, 1 - behind * 3.5);
             v *= 0.5 + 0.85 * trail;
             alpha = 0.24 + 0.76 * trail;
+          case 'matrix':
+            // Streams of changing characters with a white head, thrown forward by the bass.
+            var behind = matrixHead[x] - y / rows;
+            if (behind < 0) behind += 1;
+            head = behind * rows < 1;
+            final trail = math.max(0.0, 1 - behind * 2.6);
+            v *= 0.35 + trail;
+            alpha = 0.1 + 0.9 * trail;
+          case 'drift':
+            // Slow: brightness follows the loudness over seconds, and a soft light crosses
+            // the art corner to corner every twelve seconds.
+            var d = (x / cols + y / rows) / 2 - sweepAt;
+            d -= d.roundToDouble();
+            final sweep = math.max(0.0, 1 - d.abs() * 5);
+            v *= 0.72 + 0.3 * calm + 0.3 * sweep * sweep;
+            alpha = 0.42 + 0.35 * calm + 0.25 * sweep;
           case 'shock':
             // Each beat sends a ring out from the centre.
             var ring = 0.0;
@@ -543,15 +793,37 @@ class AsciiView extends ChangeNotifier {
             alpha = _glitchLeft > 0 && rowOffset[y] != 0 ? 1 : 0.6 + 0.5 * e;
           case 'ripple':
             // Standing rings that travel outward, deeper when it's louder.
-            final swell = 0.5 + 0.5 * math.sin(dist[i] * 20 - _time * 5);
+            final swell = 0.5 + 0.5 * math.sin(dist[i] * 20 - _ripplePhase);
             final depth = math.min(1.0, 0.25 + level * 2.2);
             v *= 0.72 + 0.6 * swell * depth;
             alpha = 0.45 + 0.55 * swell * depth + 0.15 * bass;
         }
-        if (v < threshold) continue;
-
-        var index = (math.min(1.0, v) * last).floor() + jitter[i];
-        index = index < 1 ? 1 : (index > last ? last : index);
+        int index;
+        if (braille) {
+          // A dot is lit where its own sample, scaled the way the effect scaled the cell, is bright.
+          final l = lum[i];
+          final gain = l > 0.004 ? v / l : 0.0;
+          if (gain <= 0) continue;
+          final cut = 107 / gain;
+          final o8 = i * 8;
+          var pattern = 0;
+          for (var d = 0; d < 8; d++) {
+            if (sub[o8 + d] > cut) pattern |= _dotBits[d];
+          }
+          if (pattern == 0) continue;
+          index = brailleBase + pattern;
+        } else {
+          if (v < threshold) continue;
+          if (matrix) {
+            // Matrix draws from the denser two thirds of the ramp, whatever the cover's shade.
+            index = last ~/ 3 + glyphSeed[i] % (last - last ~/ 3) + 1;
+            if (index > last) index = last;
+          } else {
+            index = (math.min(1.0, v) * last).floor() + jitter[i];
+            index = index < 1 ? 1 : (index > last ? last : index);
+          }
+          index = glyphs[index];
+        }
         alpha += lift;
         if (alpha > 1) alpha = 1;
         final o = n * 4;
@@ -560,7 +832,7 @@ class AsciiView extends ChangeNotifier {
         transforms[o + 2] = x * cellW + rowOffset[y] - inset;
         transforms[o + 3] = y * cellH - inset;
         atlas.rectFor(index, rects, n);
-        colors[n] = ((alpha * 255).round() << 24) | rgb;
+        colors[n] = head ? 0xffffffff : ((alpha * 255).round() << 24) | rgb;
         n++;
       }
     }
@@ -585,13 +857,14 @@ class AsciiView extends ChangeNotifier {
     }
     _spriteCount = n;
     // Each beat pushes the whole picture outward a touch.
-    _zoom = kick > 0.01 ? 1 + 0.028 * kick * _gain : 1;
-    _glowAlpha = _glow > 0 && _glowImage != null ? math.min(0.9, _glow * (0.3 + 0.4 * bass + 0.18 * kick)) : 0;
+    _zoom = kick > 0.01 && _mode != 'drift' ? 1 + 0.028 * kick * _gain : 1;
+    final glowLift = _mode == 'drift' ? 0.5 * _calm : 0.4 * bass + 0.18 * kick;
+    _glowAlpha = _glow > 0 && _glowImage != null ? math.min(0.9, _glow * (0.3 + glowLift)) : 0;
     notifyListeners();
   }
 
   void paint(Canvas canvas, Size size) {
-    if (!_clear) canvas.drawRect(Offset.zero & size, Paint()..color = background);
+    if (!_clear) canvas.drawRect(Offset.zero & size, Paint()..color = ThemeRegistry.byId(_theme).colors.bg);
     final glowImage = _glowImage;
     if (_glowAlpha > 0 && glowImage != null) {
       canvas.drawImageRect(
@@ -626,14 +899,25 @@ class AsciiView extends ChangeNotifier {
 
   /// The art as plain text, without the audio reaction.
   String toText() {
-    const last = ramp.length - 1;
+    final chars = ThemeRegistry.byId(_theme).artRamp;
+    final last = chars.length - 1;
+    final braille = _braille && _sub.length == _lum.length * 8;
     final lines = <String>[];
     for (var y = 0; y < rows; y++) {
       final line = StringBuffer();
       for (var x = 0; x < cols; x++) {
         final i = y * cols + x;
+        if (braille) {
+          var pattern = 0;
+          for (var d = 0; d < 8; d++) {
+            if (_sub[i * 8 + d] > 107) pattern |= _dotBits[d];
+          }
+          // U+2800 is blank but not whitespace; a space keeps lines trimmable.
+          line.write(pattern == 0 ? ' ' : String.fromCharCode(0x2800 + pattern));
+          continue;
+        }
         final l = i < _lum.length ? _lum[i] : 0.0;
-        line.write(l < threshold ? ' ' : ramp[math.max(1, (math.min(1.0, l) * last).floor())]);
+        line.write(l < threshold ? ' ' : chars[math.max(1, (math.min(1.0, l) * last).floor())]);
       }
       lines.add(line.toString().trimRight());
     }
@@ -732,8 +1016,10 @@ Future<ui.Image> drawStill(ui.Image source, String theme, double size, double dp
     if (l > hi) hi = l;
   }
   final stretch = hi - lo > 0.15;
-  final tint = themes[theme];
-  const last = ramp.length - 1;
+  final pack = ThemeRegistry.byId(theme);
+  final tint = pack.tint;
+  final glyphs = glyphIndices(pack.artRamp);
+  final last = glyphs.length - 1;
   final transforms = Float32List(count * 4);
   final rects = Float32List(count * 4);
   final colors = Int32List(count);
@@ -751,7 +1037,7 @@ Future<ui.Image> drawStill(ui.Image source, String theme, double size, double dp
     transforms[o + 1] = 0;
     transforms[o + 2] = (i % cols) * atlas.cellW - atlas.inset;
     transforms[o + 3] = (i ~/ cols) * atlas.cellH - atlas.inset;
-    atlas.rectFor(math.max(1, (math.min(1.0, l) * last).floor()), rects, n);
+    atlas.rectFor(glyphs[math.max(1, (math.min(1.0, l) * last).floor())], rects, n);
     colors[n] = 0xff000000 | (math.min(255, r * scale).floor() << 16) | (math.min(255, g * scale).floor() << 8) | math.min(255, b * scale).floor();
     n++;
   }
@@ -759,7 +1045,7 @@ Future<ui.Image> drawStill(ui.Image source, String theme, double size, double dp
   final recorder = ui.PictureRecorder();
   final canvas = Canvas(recorder);
   canvas.scale(dpr);
-  canvas.drawRect(Rect.fromLTWH(0, 0, size, size), Paint()..color = background);
+  canvas.drawRect(Rect.fromLTWH(0, 0, size, size), Paint()..color = pack.colors.bg);
   canvas.clipRect(Rect.fromLTWH(0, 0, size, size));
   canvas.drawRawAtlas(
     atlas.image,
@@ -803,4 +1089,15 @@ Future<ui.Image?> thumbnail(ui.Image cover, int px) async {
   final image = await picture.toImage(px, px);
   picture.dispose();
   return image;
+}
+
+/// Where each character of [chars] sits in the glyph atlas, which holds the built-in ramp first.
+List<int> glyphIndices(String chars) => [for (final char in chars.split('')) math.max(0, ramp.indexOf(char))];
+
+bool _sameList(List<int> a, List<int> b) {
+  if (a.length != b.length) return false;
+  for (var n = 0; n < a.length; n++) {
+    if (a[n] != b[n]) return false;
+  }
+  return true;
 }

@@ -1,3 +1,5 @@
+import 'dart:math' as math;
+
 import 'package:flutter/gestures.dart';
 import 'package:flutter/widgets.dart';
 
@@ -9,12 +11,12 @@ const _volumeCells = 10;
 
 /// A bar drawn in box characters, `━` for what has played and `─` for the rest. Click or drag to seek.
 class TextProgress extends StatefulWidget {
-  const TextProgress({super.key, required this.fraction, required this.onSeek, this.restColor = Ui.dim});
+  const TextProgress({super.key, required this.fraction, required this.onSeek, this.restColor});
 
   /// 0..1 of the way through.
   final double fraction;
   final ValueChanged<double> onSeek;
-  final Color restColor;
+  final Color? restColor;
 
   @override
   State<TextProgress> createState() => _TextProgressState();
@@ -22,38 +24,71 @@ class TextProgress extends StatefulWidget {
 
 class _TextProgressState extends State<TextProgress> {
   bool _hovered = false;
+  double? _dragging;
+  DateTime _lastSeek = DateTime.fromMillisecondsSinceEpoch(0);
+
+  void _report(Offset local, double width, {bool force = false}) {
+    final f = width > 0 ? (local.dx / width).clamp(0.0, 1.0) : 0.0;
+    setState(() => _dragging = f);
+    final now = DateTime.now();
+    if (force || now.difference(_lastSeek).inMilliseconds >= 70) {
+      _lastSeek = now;
+      widget.onSeek(f);
+    }
+  }
+
+  void _endDrag() {
+    final f = _dragging;
+    setState(() => _dragging = null);
+    if (f != null) widget.onSeek(f);
+  }
 
   @override
   Widget build(BuildContext context) {
-    final accent = Palette.of(context).accent;
+    final palette = Palette.of(context);
+    final c = palette.colors;
+    final accent = palette.accent;
     return LayoutBuilder(builder: (context, constraints) {
       final width = constraints.maxWidth;
       final cells = (width / Ui.ch).floor().clamp(0, 2000);
-      final done = (widget.fraction.clamp(0.0, 1.0) * cells).round();
-      void report(Offset local) => widget.onSeek((local.dx / width).clamp(0.0, 1.0));
+      final shown = (_dragging ?? widget.fraction).clamp(0.0, 1.0);
+      final done = (shown * cells).round();
       return MouseRegion(
         cursor: SystemMouseCursors.click,
         onEnter: (_) => setState(() => _hovered = true),
         onExit: (_) => setState(() => _hovered = false),
         child: GestureDetector(
           behavior: HitTestBehavior.opaque,
-          onTapDown: (details) => report(details.localPosition),
-          onHorizontalDragStart: (details) => report(details.localPosition),
-          onHorizontalDragUpdate: (details) => report(details.localPosition),
+          onTapDown: (details) => _report(details.localPosition, width, force: true),
+          onTapUp: (_) => setState(() => _dragging = null),
+          onTapCancel: () => setState(() => _dragging = null),
+          onHorizontalDragStart: (details) => _report(details.localPosition, width, force: true),
+          onHorizontalDragUpdate: (details) => _report(details.localPosition, width),
+          onHorizontalDragEnd: (_) => _endDrag(),
+          onHorizontalDragCancel: () => setState(() => _dragging = null),
+          // Touch screens get a taller strip to hit, and a handle showing where the finger can grab.
           child: SizedBox(
-            height: Ui.barRow,
-            child: Align(
-              alignment: Alignment.centerLeft,
-              child: Text.rich(
+            height: Ui.touch ? 36 : Ui.barRow,
+            child: Stack(alignment: Alignment.centerLeft, children: [
+              Text.rich(
                 TextSpan(children: [
                   TextSpan(text: '━' * done, style: Ui.text(color: accent)),
-                  TextSpan(text: '─' * (cells - done), style: Ui.text(color: _hovered ? Ui.fg : widget.restColor)),
+                  TextSpan(text: '─' * (cells - done), style: Ui.text(color: _hovered ? c.fg : (widget.restColor ?? c.dim))),
                 ]),
                 maxLines: 1,
                 softWrap: false,
                 overflow: TextOverflow.clip,
               ),
-            ),
+              if (Ui.touch)
+                Positioned(
+                  left: (done * Ui.ch - 5).clamp(0.0, math.max(0.0, width - 10)),
+                  child: Container(
+                    width: 10,
+                    height: 18,
+                    decoration: BoxDecoration(color: accent, border: Border.all(color: c.bg)),
+                  ),
+                ),
+            ]),
           ),
         ),
       );
@@ -86,18 +121,20 @@ class _BarButtonState extends State<BarButton> {
 
   @override
   Widget build(BuildContext context) {
-    final accent = Palette.of(context).accent;
+    final palette = Palette.of(context);
+    final c = palette.colors;
+    final accent = palette.accent;
     final inverted = _pressed || (widget.narrow && widget.on && !widget.sym);
     final showKey = widget.keyName != null && !widget.narrow;
     final labelColor = inverted
-        ? Ui.bg
+        ? c.bg
         : widget.on
             ? accent
             : _hovered
-                ? Ui.bright
-                : (widget.sym ? Ui.fg : Ui.dim);
+                ? c.bright
+                : (widget.sym || Ui.touch ? c.fg : c.dim);
     final keyLit = widget.on || _pressed;
-    final pad = widget.sym ? Ui.ch : Ui.ch / 2;
+    final pad = widget.sym ? (Ui.touch ? 1.75 * Ui.ch : Ui.ch) : (Ui.touch ? Ui.ch : Ui.ch / 2);
     return MouseRegion(
       cursor: SystemMouseCursors.click,
       onEnter: (_) => setState(() => _hovered = true),
@@ -109,15 +146,15 @@ class _BarButtonState extends State<BarButton> {
         onTapCancel: () => setState(() => _pressed = false),
         onTap: widget.onTap,
         child: Container(
-          height: Ui.row,
+          height: Ui.touch ? Ui.buttonRow : Ui.row,
           padding: EdgeInsets.only(left: showKey ? 0 : pad, right: pad),
-          color: inverted ? accent : (_hovered ? Ui.hover : null),
+          color: inverted ? accent : (_hovered ? c.hover : null),
           child: Row(mainAxisSize: MainAxisSize.min, children: [
             if (showKey) ...[
               Container(
                 padding: EdgeInsets.symmetric(horizontal: Ui.ch / 2),
                 color: keyLit ? accent : null,
-                child: Text(widget.keyName!, style: Ui.text(color: keyLit ? Ui.bg : Ui.fg)),
+                child: Text(widget.keyName!, style: Ui.text(color: keyLit ? c.bg : c.fg)),
               ),
               SizedBox(width: Ui.ch / 2),
             ],
@@ -143,6 +180,7 @@ class _VolumeBarState extends State<_VolumeBar> {
 
   @override
   Widget build(BuildContext context) {
+    final c = Palette.of(context).colors;
     final player = widget.app.player;
     final level = (player.volume * _volumeCells).round();
     final filled = player.muted ? 0 : level;
@@ -162,8 +200,8 @@ class _VolumeBarState extends State<_VolumeBar> {
           child: Align(
             alignment: Alignment.centerLeft,
             child: Text.rich(TextSpan(children: [
-              TextSpan(text: '█' * filled, style: Ui.text(color: _hovered ? Ui.bright : Ui.fg)),
-              TextSpan(text: '░' * (_volumeCells - filled), style: Ui.text(color: Ui.dim)),
+              TextSpan(text: '█' * filled, style: Ui.text(color: _hovered ? c.bright : c.fg)),
+              TextSpan(text: '░' * (_volumeCells - filled), style: Ui.text(color: c.dim)),
             ])),
           ),
         ),
@@ -180,10 +218,12 @@ class Bar extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    // The window's own border takes a pixel or two; breakpoints follow the window's size, as CSS did.
     final width = MediaQuery.sizeOf(context).width + 4;
-    final narrow = width < 640;
-    final hazy = Palette.of(context).hazy;
+    final touch = Ui.touch;
+    final narrow = width < 640 || touch;
+    final palette = Palette.of(context);
+    final c = palette.colors;
+    final hazy = palette.hazy;
     return ListenableBuilder(
       listenable: frame,
       builder: (context, _) {
@@ -202,8 +242,8 @@ class Bar extends StatelessWidget {
           play,
           BarButton(label: '>>', sym: true, onTap: app.next),
         ];
-        final gap = narrow ? Ui.ch : 1.5 * Ui.ch;
-        final groupGap = narrow ? 2 * Ui.ch : 3 * Ui.ch;
+        final gap = narrow ? Ui.ch * 0.75 : 1.5 * Ui.ch;
+        final groupGap = narrow ? 1.5 * Ui.ch : 3 * Ui.ch;
         Widget spaced(List<Widget> items, double space) => Row(mainAxisSize: MainAxisSize.min, children: [
               for (var n = 0; n < items.length; n++) ...[if (n > 0) SizedBox(width: space), items[n]],
             ]);
@@ -223,61 +263,93 @@ class Bar extends StatelessWidget {
                 progress,
                 SizedBox(width: 2 * Ui.ch),
                 Text.rich(TextSpan(children: [
-                  TextSpan(text: clockTime(time), style: Ui.text(color: Ui.bright)),
-                  TextSpan(text: ' / ${clockTime(duration)}', style: Ui.text(color: Ui.dim)),
+                  TextSpan(text: clockTime(time), style: Ui.text(color: c.bright)),
+                  TextSpan(text: ' / ${clockTime(duration)}', style: Ui.text(color: c.dim)),
                 ])),
-                SizedBox(width: 2 * Ui.ch),
-                const Txt('vol', color: Ui.dim),
-                if (!narrow) ...[SizedBox(width: Ui.ch), _VolumeBar(app)],
-                SizedBox(width: Ui.ch),
-                Txt(player.muted ? 'mute' : '${(player.volume * 100).round()}%'.padLeft(4), color: Ui.bright),
+                // Phones have volume keys of their own.
+                if (!touch) ...[
+                  SizedBox(width: 2 * Ui.ch),
+                  Txt('vol', color: c.dim),
+                  if (!narrow) ...[SizedBox(width: Ui.ch), _VolumeBar(app)],
+                  SizedBox(width: Ui.ch),
+                  GestureDetector(
+                    onTap: () {
+                      app.player.toggleMute();
+                      app.changed();
+                    },
+                    child: Txt(player.muted ? 'mute' : '${(player.volume * 100).round()}%'.padLeft(4), color: c.bright),
+                  ),
+                ],
               ]),
             ),
-            SizedBox(
+            if (touch)
+              SizedBox(height: Ui.buttonRow, child: _touchButtons(width, transport))
+            else
+              SizedBox(
               height: Ui.barRow,
-              child: ClipRect(
-                child: OverflowBox(
-                  alignment: Alignment.centerLeft,
-                  maxWidth: double.infinity,
-                  child: Row(mainAxisSize: MainAxisSize.min, children: [
-                    spaced(transport, gap),
-                    SizedBox(width: groupGap),
-                    spaced([
-                      BarButton(label: 'shuf', keyName: 's', on: app.settings.shuffle, narrow: narrow, onTap: app.toggleShuffle),
-                      BarButton(label: repeat == 'off' ? 'rep' : 'rep ${repeat == 'one' ? '1' : 'all'}', keyName: 'r', on: repeat != 'off', narrow: narrow, onTap: app.cycleRepeat),
-                    ], gap),
-                    if (width >= 500) ...[
-                      SizedBox(width: groupGap),
-                      spaced([
-                        BarButton(label: 'vis', keyName: 'v', narrow: narrow, onTap: app.cycleVisual),
-                        if (width >= 700) BarButton(label: 'thm', keyName: 't', narrow: narrow, onTap: app.cycleTheme),
-                      ], gap),
-                    ],
-                    SizedBox(width: groupGap),
-                    spaced([
-                      BarButton(label: 'lyr', keyName: 'y', on: app.lyricsOpen, narrow: narrow, onTap: app.toggleLyrics),
-                      BarButton(label: 'amb', keyName: 'b', on: app.ambient, narrow: narrow, onTap: app.toggleAmbient),
-                      if (width >= 560) BarButton(label: 'cin', keyName: 'k', on: app.cinema, narrow: narrow, onTap: app.toggleCinema),
-                      BarButton(label: 'que', keyName: 'l', on: app.queueOpen, narrow: narrow, onTap: app.toggleQueue),
-                      BarButton(
-                        label: 'menu',
-                        keyName: 'tab',
-                        narrow: narrow,
-                        onTap: () => app.menu.isOpen ? app.closePanels() : app.show(app.menu.open),
-                      ),
-                    ], gap),
-                  ]),
-                ),
+              child: SingleChildScrollView(
+                scrollDirection: Axis.horizontal,
+                child: Row(mainAxisSize: MainAxisSize.min, children: [
+                  spaced(transport, gap),
+                  SizedBox(width: groupGap),
+                  spaced([
+                    BarButton(label: 'shuf', keyName: 's', on: app.settings.shuffle, narrow: narrow, onTap: app.toggleShuffle),
+                    BarButton(label: repeat == 'off' ? 'rep' : 'rep ${repeat == 'one' ? '1' : 'all'}', keyName: 'r', on: repeat != 'off', narrow: narrow, onTap: app.cycleRepeat),
+                  ], gap),
+                  SizedBox(width: groupGap),
+                  spaced([
+                    BarButton(label: 'vis', keyName: 'v', narrow: narrow, onTap: app.cycleVisual),
+                    BarButton(label: 'thm', keyName: 't', narrow: narrow, onTap: app.cycleTheme),
+                  ], gap),
+                  SizedBox(width: groupGap),
+                  spaced([
+                    BarButton(label: 'lyr', keyName: 'y', on: app.lyricsOpen, narrow: narrow, onTap: app.toggleLyrics),
+                    BarButton(label: 'amb', keyName: 'b', on: app.ambient, narrow: narrow, onTap: app.toggleAmbient),
+                    BarButton(label: 'cin', keyName: 'k', on: app.cinema, narrow: narrow, onTap: app.toggleCinema),
+                    BarButton(label: 'que', keyName: 'l', on: app.queueOpen, narrow: narrow, onTap: app.toggleQueue),
+                    BarButton(
+                      label: 'menu',
+                      keyName: 'tab',
+                      narrow: narrow,
+                      onTap: () => app.menu.isOpen ? app.closePanels() : app.show(app.menu.open),
+                    ),
+                  ], gap),
+                ]),
               ),
             ),
           ]);
         }
         return Glass(
-          border: Border(top: BorderSide(color: hazy ? Ui.fg.withValues(alpha: 0.18) : Ui.rule)),
+          border: Border(top: BorderSide(color: hazy ? c.fg.withValues(alpha: 0.18) : c.rule)),
           padding: const EdgeInsets.symmetric(vertical: 4, horizontal: Ui.pad),
           child: content,
         );
       },
+    );
+  }
+
+  /// The touch screen's button row: big transport buttons, then the views, as many as fit.
+  Widget _touchButtons(double width, List<Widget> transport) {
+    final room = width / Ui.ch;
+    final repeat = app.settings.repeat;
+    final views = [
+      BarButton(label: 'lyr', on: app.lyricsOpen, narrow: true, onTap: app.toggleLyrics),
+      BarButton(label: 'cin', on: app.cinema, narrow: true, onTap: app.toggleCinema),
+      if (room >= 52) BarButton(label: 'amb', on: app.ambient, narrow: true, onTap: app.toggleAmbient),
+      BarButton(label: 'que', on: app.queueOpen, narrow: true, onTap: app.toggleQueue),
+      BarButton(label: 'menu', narrow: true, onTap: () => app.menu.isOpen ? app.closePanels() : app.show(app.menu.open)),
+    ];
+    final modes = [
+      BarButton(label: 'shuf', on: app.settings.shuffle, narrow: true, onTap: app.toggleShuffle),
+      BarButton(label: repeat == 'off' ? 'rep' : 'rep ${repeat == 'one' ? '1' : 'all'}', on: repeat != 'off', narrow: true, onTap: app.cycleRepeat),
+    ];
+    return Row(
+      children: [
+        ...transport,
+        const Spacer(),
+        if (room >= 60) ...[...modes, SizedBox(width: Ui.ch)],
+        ...views,
+      ],
     );
   }
 }

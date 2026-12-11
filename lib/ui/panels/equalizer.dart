@@ -99,6 +99,7 @@ class EqualizerBox extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final palette = Palette.of(context);
+    final c = palette.colors;
     final gains = eq.app.settings.eqGains;
     final cellW = _column * Ui.ch;
 
@@ -124,7 +125,7 @@ class EqualizerBox extends StatelessWidget {
       rows.add(Row(mainAxisSize: MainAxisSize.min, children: [
         SizedBox(
           width: 5 * Ui.ch,
-          child: Text('${_signed(db).padLeft(3)} ${db == 0 ? '┼' : '│'}', softWrap: false, style: Ui.text(color: Ui.dim, height: _graphRow)),
+          child: Text('${_signed(db).padLeft(3)} ${db == 0 ? '┼' : '│'}', softWrap: false, style: Ui.text(color: c.dim, height: _graphRow)),
         ),
         for (var band = 0; band < gains.length; band++)
           () {
@@ -141,17 +142,17 @@ class EqualizerBox extends StatelessWidget {
             }
             final lit = bar != '  ' && bar != '──';
             final pad = db == 0 ? '──' : '  ';
-            return cell('$pad$bar$pad', band, lit ? Ui.fg : Ui.dim, db: db, lit: lit);
+            return cell('$pad$bar$pad', band, lit ? c.fg : c.dim, db: db, lit: lit);
           }(),
       ]));
     }
     rows.add(Row(mainAxisSize: MainAxisSize.min, children: [
       SizedBox(width: 5 * Ui.ch),
-      for (var band = 0; band < gains.length; band++) cell(_centred(_labels[band]), band, Ui.dim),
+      for (var band = 0; band < gains.length; band++) cell(_centred(_labels[band]), band, c.dim),
     ]));
     rows.add(Row(mainAxisSize: MainAxisSize.min, children: [
       SizedBox(width: 5 * Ui.ch),
-      for (var band = 0; band < gains.length; band++) cell(_centred(_signed(gains[band])), band, Ui.dim),
+      for (var band = 0; band < gains.length; band++) cell(_centred(_signed(gains[band])), band, c.dim),
     ]));
 
     return BoxFrame(title: 'equalizer', widthCh: 59, children: [
@@ -162,7 +163,7 @@ class EqualizerBox extends StatelessWidget {
             Padding(
               padding: const EdgeInsets.only(bottom: 9),
               child: Text.rich(TextSpan(children: [
-                TextSpan(text: 'preset  ', style: Ui.text()),
+                TextSpan(text: 'preset  ', style: Ui.text(color: c.fg)),
                 TextSpan(text: eq.app.settings.eqPreset, style: Ui.text(color: palette.accent)),
               ])),
             ),
@@ -170,7 +171,18 @@ class EqualizerBox extends StatelessWidget {
           ]),
         ),
       ),
-      const Hints([('←→', 'band'), ('↑↓', 'gain'), ('p', 'preset'), ('0', 'flat'), ('esc', 'close')]),
+      ActionBar([
+        ActionButton('preset', keyName: 'p', onTap: () {
+          stepPreset(eq._settings, 1);
+          eq.app.applySettings();
+        }),
+        ActionButton('flat', keyName: '0', onTap: () {
+          eq._settings.eqPreset = 'flat';
+          eq._settings.eqGains = [...eqPresets['flat']!];
+          eq.app.applySettings();
+        }),
+        ActionButton('close', keyName: 'esc', onTap: eq.close),
+      ]),
     ]);
   }
 }

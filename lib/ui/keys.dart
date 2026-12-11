@@ -80,6 +80,30 @@ class Keypress {
   }
 }
 
+/// Sends a key as if it had been typed. On touch screens the key hints are buttons that use it.
+class KeyRelay {
+  static bool Function(Keypress key)? handler;
+
+  static bool press(Keypress key) => handler?.call(key) ?? false;
+
+  static const _words = {'enter': 'Enter', 'esc': 'Escape', 'del': 'Delete', 'tab': 'Tab', 'space': ' '};
+  static const _arrows = {'←': 'ArrowLeft', '→': 'ArrowRight', '↑': 'ArrowUp', '↓': 'ArrowDown'};
+
+  /// The keys a hint such as 'shift enter', 'esc', 's' or '←→' stands for, each with its label.
+  /// Arrow runs give one key per arrow, so each can be its own button.
+  static List<(String, Keypress)> parse(String hint) {
+    if (hint.isEmpty) return const [];
+    if (hint.runes.every((rune) => _arrows.containsKey(String.fromCharCode(rune)))) {
+      return [for (final rune in hint.runes) (String.fromCharCode(rune), Keypress(_arrows[String.fromCharCode(rune)]!))];
+    }
+    final shift = hint.startsWith('shift ');
+    final name = shift ? hint.substring(6) : hint;
+    final key = _words[name] ?? (name.length == 1 ? name : null);
+    if (key == null) return const [];
+    return [(hint, Keypress(key, shift: shift))];
+  }
+}
+
 /// Anything that opens over the player and takes the keyboard while it is open.
 abstract class Panel {
   bool get isOpen;

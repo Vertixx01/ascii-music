@@ -63,18 +63,19 @@ class AboutBox extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final palette = Palette.of(context);
+    final c = palette.colors;
     final state = about.app.update;
     final note = state.note.isNotEmpty
         ? state.note
         : state.phase == UpdatePhase.available
-            ? 'Press o to open the release page and download it.'
+            ? (Ui.touch ? 'Tap open release page to download it.' : 'Press o to open the release page and download it.')
             : '';
 
     final mark = Text.rich(
       TextSpan(children: [
         for (final row in _mark) ...[
           for (var n = 0; n < row.length; n++)
-            TextSpan(text: row[n], style: Ui.text(color: row[n] == '.' ? Ui.rule : _colourAt(n / (row.length - 1)), height: 15)),
+            TextSpan(text: row[n], style: Ui.text(color: row[n] == '.' ? c.rule : _colourAt(n / (row.length - 1)), height: 15)),
           TextSpan(text: '\n', style: Ui.text(height: 15)),
         ],
       ]),
@@ -85,21 +86,21 @@ class AboutBox extends StatelessWidget {
 
     final text = Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
       para(Text.rich(TextSpan(children: [
-        TextSpan(text: 'ascii-music ', style: Ui.text(color: Ui.bright)),
-        TextSpan(text: appVersion, style: Ui.text(color: Ui.dim)),
+        TextSpan(text: 'ascii-music ', style: Ui.text(color: c.bright)),
+        TextSpan(text: appVersion, style: Ui.text(color: c.dim)),
       ]))),
       para(const Txt('A music player for people who like terminals. It draws the cover of what is playing in coloured characters that move with the sound.', ellipsis: false)),
       para(Text.rich(TextSpan(children: [
-        TextSpan(text: 'made by vertixx with ', style: Ui.text(color: Ui.bright)),
-        TextSpan(text: '❤', style: Ui.text(color: Ui.heart)),
+        TextSpan(text: 'made by vertixx with ', style: Ui.text(color: c.bright)),
+        TextSpan(text: '❤', style: Ui.text(color: c.heart)),
       ]))),
       para(Text.rich(TextSpan(children: [
-        TextSpan(text: 'updates: ', style: Ui.text()),
+        TextSpan(text: 'updates: ', style: Ui.text(color: c.fg)),
         TextSpan(text: updateText(state), style: Ui.text(color: palette.accent)),
       ]))),
-      if (note.isNotEmpty) para(Txt(note, color: Ui.dim, ellipsis: false)),
-      para(const Txt('Reads tags with audio_metadata_reader. Online search and fetch use yt-dlp and ffmpeg; lyrics lookups use lrclib.net.', color: Ui.dim, ellipsis: false)),
-      Txt('Flutter, Dart ${Platform.version.split(' ').first}, ${Platform.operatingSystem}', color: Ui.dim, ellipsis: false),
+      if (note.isNotEmpty) para(Txt(note, color: c.dim, ellipsis: false)),
+      para(Txt('Reads tags with audio_metadata_reader. Online search and fetch use yt-dlp and ffmpeg; lyrics lookups use lrclib.net.', color: c.dim, ellipsis: false)),
+      Txt('Flutter, Dart ${Platform.version.split(' ').first}, ${Platform.operatingSystem}', color: c.dim, ellipsis: false),
     ]);
 
     return BoxFrame(title: 'about', widthCh: 72, children: [
@@ -119,7 +120,11 @@ class AboutBox extends StatelessWidget {
           }),
         ),
       ),
-      Hints([('u', 'check for updates'), if (state.phase == UpdatePhase.available) ('o', 'open release page'), ('esc', 'close')]),
+      ActionBar([
+        ActionButton('check for updates', keyName: 'u', onTap: () => about.app.checkForUpdates(true)),
+        if (state.phase == UpdatePhase.available) ActionButton('open release page', keyName: 'o', primary: true, onTap: about.app.openRelease),
+        ActionButton('close', keyName: 'esc', onTap: about.close),
+      ]),
     ]);
   }
 }

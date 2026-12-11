@@ -1,0 +1,10 @@
+{
+  "featured": [
+    { "repo": "Vertixx01/ascii-music", "path": "marketplace/examples/lantern" },
+    { "repo": "Vertixx01/ascii-music", "path": "marketplace/examples/deep-sea" }
+  ],
+  "plugins": [
+    { "repo": "Vertixx01/ascii-music", "path": "marketplace/plugins/spotify" }
+  ],
+  "blocklist": []
+}
