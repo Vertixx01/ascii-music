@@ -178,8 +178,8 @@ class AppController extends ChangeNotifier {
   final queueKeys = <QueueItem, GlobalKey>{};
   final queueScroll = ScrollController();
 
-  late Menu menu;
-  late Menu settingsMenu;
+  late final Menu menu;
+  late final Menu settingsMenu;
   late final HelpPanel help;
   late final Tour tour;
   late final About about;
@@ -1296,8 +1296,10 @@ class AppController extends ChangeNotifier {
 
   void refreshPlugins() {
     final (nextMenu, nextSettings) = buildAppMenus(this);
-    menu = nextMenu;
-    settingsMenu = nextSettings;
+    menu.replaceSections(nextMenu.sections);
+    settingsMenu.replaceSections(nextSettings.sections);
+    nextMenu.dispose();
+    nextSettings.dispose();
     if (PluginRegistry.activeForCapability('spotify-playlists') != null) {
       unawaited(spotifyPanel.loadSavedSession());
     }

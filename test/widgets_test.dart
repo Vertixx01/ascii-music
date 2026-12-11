@@ -4,12 +4,15 @@ import 'package:ascii_music/audio/player.dart';
 import 'package:ascii_music/core/plugin_pack.dart';
 import 'package:ascii_music/core/settings.dart';
 import 'package:ascii_music/core/theme_pack.dart';
+import 'package:ascii_music/ui/keys.dart';
+import 'package:ascii_music/ui/panels/menu.dart';
 import 'package:ascii_music/ui/panels/plugins.dart';
 import 'package:ascii_music/ui/panels/spotify.dart';
 import 'package:ascii_music/ui/panels/tour.dart';
 import 'package:ascii_music/ui/screen.dart';
 import 'package:ascii_music/ui/theme.dart';
 import 'package:ascii_music/ui/widgets.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -117,5 +120,59 @@ void main() {
 
     await tester.pumpWidget(_wrap(PluginsBox(app.pluginsPanel)));
     expect(find.text('Spotify Library'), findsOneWidget);
+  });
+
+  testWidgets('Tab menu opens and closes cleanly on Escape and Tab after refreshPlugins', (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    PluginRegistry.setInstalled([]);
+    addTearDown(() => PluginRegistry.setInstalled([]));
+    final store = await Store.open();
+    final app = AppController(store, Player(0.7), [])..initForTest();
+    addTearDown(app.dispose);
+    app.refreshPlugins();
+
+    await tester.pumpWidget(
+      WidgetsApp(
+        color: const Color(0xFF000000),
+        builder: (context, _) => _wrap(
+          Focus(
+            focusNode: app.rootFocus,
+            autofocus: true,
+            onKeyEvent: (_, event) {
+              final key = Keypress.from(event);
+              if (key == null) return KeyEventResult.ignored;
+              return app.handleKey(key) ? KeyEventResult.handled : KeyEventResult.ignored;
+            },
+            child: ListenableBuilder(
+              listenable: app,
+              builder: (_, _) => Stack(
+                children: [
+                  const SizedBox.expand(),
+                  if (app.menu.isOpen) OverlayArea(onClose: app.closePanels, child: MenuBox(app.menu)),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+
+    expect(find.byType(MenuBox), findsNothing);
+
+    await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+    await tester.pump();
+    expect(find.byType(MenuBox), findsOneWidget);
+
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await tester.pump();
+    expect(find.byType(MenuBox), findsNothing);
+
+    await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+    await tester.pump();
+    expect(find.byType(MenuBox), findsOneWidget);
+
+    await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+    await tester.pump();
+    expect(find.byType(MenuBox), findsNothing);
   });
 }

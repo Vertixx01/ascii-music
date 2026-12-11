@@ -4,6 +4,7 @@ import 'package:ascii_music/app/controller.dart';
 import 'package:ascii_music/app/downloads.dart';
 import 'package:ascii_music/audio/player.dart';
 import 'package:ascii_music/core/settings.dart';
+import 'package:ascii_music/ui/keys.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:path/path.dart' as p;
 import 'package:shared_preferences/shared_preferences.dart';
@@ -104,5 +105,45 @@ void main() {
     // Dismissing after finish clears the bar.
     tracker.dismiss();
     expect(tracker.current, isNull);
+  });
+
+  test('refreshPlugins keeps menu and settingsMenu registered and closing on Esc/Tab', () async {
+    SharedPreferences.setMockInitialValues({});
+    final store = await Store.open();
+    final app = AppController(store, Player(0.7), [])..initForTest();
+    addTearDown(app.dispose);
+
+    app.refreshPlugins();
+
+    expect(app.handleKey(const Keypress('Tab')), isTrue);
+    expect(app.menu.isOpen, isTrue);
+    expect(app.anyPanelOpen, isTrue);
+
+    expect(app.handleKey(const Keypress('Escape')), isTrue);
+    expect(app.menu.isOpen, isFalse);
+    expect(app.anyPanelOpen, isFalse);
+
+    expect(app.handleKey(const Keypress('Tab')), isTrue);
+    expect(app.menu.isOpen, isTrue);
+    expect(app.handleKey(const Keypress('Tab')), isTrue);
+    expect(app.menu.isOpen, isFalse);
+
+    app.show(app.menu.open);
+    expect(app.menu.isOpen, isTrue);
+    app.closePanels();
+    expect(app.menu.isOpen, isFalse);
+
+    var notified = 0;
+    app.addListener(() => notified++);
+    app.show(app.menu.open);
+    notified = 0;
+    app.menu.close();
+    expect(app.menu.isOpen, isFalse);
+    expect(notified, 1);
+
+    expect(app.handleKey(const Keypress(',')), isTrue);
+    expect(app.settingsMenu.isOpen, isTrue);
+    expect(app.handleKey(const Keypress('Escape')), isTrue);
+    expect(app.settingsMenu.isOpen, isFalse);
   });
 }

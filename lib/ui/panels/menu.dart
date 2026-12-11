@@ -36,8 +36,8 @@ class Menu extends ChangeNotifier implements Panel {
   Menu(this.title, this.sections) : _items = [for (final section in sections) ...section.items];
 
   final String title;
-  final List<MenuSection> sections;
-  final List<MenuItem> _items;
+  List<MenuSection> sections;
+  List<MenuItem> _items;
   final _keys = <int, GlobalKey>{};
   int index = 0;
   bool _open = false;
@@ -60,6 +60,15 @@ class Menu extends ChangeNotifier implements Panel {
   /// Re-reads every option's value.
   void refresh() {
     if (_open) notifyListeners();
+  }
+
+  /// Replaces the menu's sections in place without disturbing panel registration or listeners.
+  void replaceSections(List<MenuSection> next) {
+    sections = next;
+    _items = [for (final section in next) ...section.items];
+    _keys.clear();
+    index = _items.isEmpty ? 0 : index.clamp(0, _items.length - 1);
+    notifyListeners();
   }
 
   GlobalKey keyFor(int n) => _keys.putIfAbsent(n, GlobalKey.new);
